@@ -102,7 +102,7 @@ All local persistent databases use SQLite3 and maintain automated backups via `b
 
 3. **`notes_service.py`** (`notes.db`):
    - Second brain knowledge storage with tagging and keyword search.
-   - Contact storage (contains note for girlfriend Aishwarya: `aaishwaryapatil015@gmail.com`).
+   - Contact storage (contains note for girlfriend Aishwarya: `contact@example.invalid`).
 
 4. **`tasks_service.py`** (`tasks.db`):
    - Priority-based to-do list with completion toggles and overdue alerts.
@@ -187,7 +187,7 @@ LINKEDIN_PERSON_URN=
    - The local `token.json` has full scopes (Calendar, Sheets, Drive, Gmail Read/Write).
    - The Base64 string for `GOOGLE_TOKEN_JSON` needs to be saved on Render so the cloud instance can send emails without permission errors.
 2. **Contact Memory**:
-   - A note has been recorded in `notes.db` linking Aishwarya's email (`aaishwaryapatil015@gmail.com`).
+   - A note has been recorded in `notes.db` linking Aishwarya's email (`contact@example.invalid`).
 3. **Reminders Clarity**:
    - Updated `reminders_service.py` with relative countdowns to prevent time misinterpretations.
 4. **LinkedIn**:

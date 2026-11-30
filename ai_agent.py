@@ -25,6 +25,8 @@ import reminders_service
 import books_service
 import sheets_service
 import linkedin_service
+import checkin_service
+import assistant_state
 
 logger = logging.getLogger("YoBotAI")
 
@@ -49,6 +51,9 @@ MODELS_POOL = [
 ]
 
 tools_list = [
+    checkin_service.configure_daily_checkin,
+    checkin_service.daily_checkin_status,
+    checkin_service.stop_daily_checkin,
     # Notes
     notes_service.add_note,
     notes_service.search_notes,
@@ -125,7 +130,7 @@ _agent_lock = threading.RLock()
 def get_available_tools():
     if config.is_admin(config.get_current_user_id()):
         return tools_list
-    private_modules = {"device_service", "calendar_service", "gmail_service", "sheets_service", "linkedin_service"}
+    private_modules = {"device_service", "calendar_service", "gmail_service", "sheets_service", "linkedin_service", "checkin_service"}
     available = [tool for tool in tools_list if tool.__module__ not in private_modules]
     if google_accounts.connected():
         available.extend(tool for tool in tools_list if tool.__module__ in {"gmail_service", "calendar_service"})
@@ -201,7 +206,6 @@ def get_or_create_chat_session(user_id: int):
     global chat_sessions, _last_date
     today = datetime.now(config.get_tz()).date()
     if _last_date is None or today != _last_date:
-        chat_sessions.clear()
         _last_date = today
 
     if user_id not in chat_sessions:
@@ -212,7 +216,9 @@ def get_or_create_chat_session(user_id: int):
                 system_instruction=get_dynamic_system_prompt(),
                 tools=get_available_tools(),
                 temperature=0.7
-            )
+            ),
+            history=[types.Content(role=turn["role"], parts=[types.Part(text=turn["text"])])
+                     for turn in assistant_state.get(user_id, "conversation", [])]
         )
 
     return chat_sessions[user_id]
@@ -289,11 +295,12 @@ def _query_gemini_agent(prompt: str) -> str:
             if receipt:
                 return receipt["status"]  # Do not rotate/retry after a successful write.
             err_str = str(e).lower()
-            logger.warning(f"Model {get_current_model_name()} error ({e}). Rotating model...")
+            logger.warning("Model request failed (%s); using another model on the next request", type(e).__name__)
             current_model_idx = (current_model_idx + 1) % len(MODELS_POOL)
-            chat_sessions.clear()  # Reinitialize with next model
-            attempts += 1
-            continue
+            chat_sessions.pop(user_id, None)
+            # A model failure can occur after ANY tool has already written.
+            # Never replay this request automatically on another model.
+            return "I could not complete this request reliably. Some actions may have completed; check their status before retrying."
 
     return "YoBot is temporarily unavailable. Please try again in a moment."
 
@@ -347,7 +354,46 @@ def rewrite_email_draft(draft: dict, tone: str) -> dict:
     )
     return json.loads(response.text)
 
-def query_agent(prompt: str) -> str:
+def query_agent(prompt: str, request_id: str | None = None) -> str:
+    """Persist bounded dialogue and drafts before reporting the result."""
+    import assistant_state
+    uid = config.get_current_user_id()
+    with _agent_lock:
+        try:
+            if request_id is not None:
+                request_id = str(request_id)
+                def claim(state):
+                    requests = state.setdefault("requests", {})
+                    if request_id in requests:
+                        return requests[request_id].get("reply") or "This request was already started. Its result is uncertain; check status before retrying."
+                    if len(requests) >= 100:
+                        del requests[next(iter(requests))]
+                    requests[request_id] = {"status": "started"}
+                    return None
+                duplicate = assistant_state.mutate(uid, claim)
+                if duplicate is not None:
+                    return duplicate
+            saved = assistant_state.get(uid, "email_draft")
+            if uid not in gmail_service._drafts and saved:
+                gmail_service._drafts[uid] = saved
+            saved_post = assistant_state.get(uid, "linkedin_draft")
+            if uid not in linkedin_service._drafts and saved_post:
+                linkedin_service._drafts[uid] = saved_post
+            reply = _query_agent(prompt)
+            assistant_state.set_value(uid, "email_draft", gmail_service._drafts.get(uid))
+            assistant_state.set_value(uid, "linkedin_draft", linkedin_service._drafts.get(uid))
+            assistant_state.remember(uid, prompt, reply)
+            if request_id is not None:
+                def finish(state):
+                    state["requests"][request_id] = {"status": "completed", "reply": reply}
+                assistant_state.mutate(uid, finish)
+            return reply
+        except Exception:
+            logger.warning("Assistant state or request failed; automatic retry disabled")
+            return "I could not verify this request or save its conversation state. Some actions may have completed; check their status before retrying."
+
+
+def _query_agent(prompt: str) -> str:
     """
     Intelligent dual-brain router:
     - If prompt requires specific device actions, database writes, or live services, routes directly to Gemini tool caller.

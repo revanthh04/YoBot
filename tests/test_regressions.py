@@ -59,6 +59,7 @@ class IsolatedTest(unittest.TestCase):
         for target in ("requests.sessions.Session.request", "httpx.Client.send",
                        "httplib2.Http.request"):
             self.stack.enter_context(patch(target, side_effect=AssertionError("Network disabled in tests")))
+        Path(SANDBOX.name, "assistant_state.db").unlink(missing_ok=True)
         config.set_current_user(config.ADMIN_USER_ID, "Revanth Sir")
         bot.gmail_service._drafts.clear()
         config.MISSING_DATABASES.clear()

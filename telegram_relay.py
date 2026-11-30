@@ -11,7 +11,7 @@ import config
 
 AISHWARYA = 8222441411
 LINK = "Connect me to Revanth"
-DB = Path("telegram_connections.db")
+DB = Path(config.DATA_DIR) / "telegram_connections.db"
 NAMES = {config.ADMIN_USER_ID: "Revanth", AISHWARYA: "Aishwarya"}
 
 
@@ -86,7 +86,7 @@ def parse_message(text, peer):
 
 
 async def deliver(bot, uid, peer, body):
-    await bot.send_message(chat_id=peer, text=f"Telegram message from {NAMES[uid]}:\n{body}",
+    return await bot.send_message(chat_id=peer, text=f"Telegram message from {NAMES[uid]}:\n{body}",
                            reply_markup=ForceReply(input_field_placeholder="Type your reply"))
 
 
@@ -96,20 +96,34 @@ async def handle(update, context, transcript=None):
     if uid not in NAMES or update.effective_chat.type != "private":
         return False
     text = (transcript or msg.text or "").strip()
+    if text.lower() == "telegram outbox" and uid == config.ADMIN_USER_ID:
+        import assistant_state
+        rows = assistant_state.get(config.ADMIN_USER_ID, "outbox", {})
+        lines = [f"{key[:12]}: {row['status']} — {row['body'][:150]}"
+                 for key, row in list(rows.items())[-10:]]
+        await msg.reply_text("Recent Telegram deliveries:\n" + ("\n".join(lines) or "No queued messages.") +
+                             "\nFor uncertain deliveries, check the recipient chat before sending a new message.")
+        return True
     connect = re.fullmatch(r"connect me(?: to|,)?\s+revanth[.!]?", text, re.I)
     if uid == AISHWARYA and (connect or text.casefold() == "disconnect from revanth"):
         enabled = bool(connect)
         connection(uid, enabled)
-        queued = pending("take")
         await msg.reply_text("Connected. You can now say ‘Send hello to Revanth’." if enabled else "Disconnected.")
-        if enabled and queued and config.is_authorized(config.ADMIN_USER_ID):
-            try:
-                await deliver(context.bot, config.ADMIN_USER_ID, uid, queued)
-            except TelegramError:
-                status = "Telegram delivery of your waiting message could not be confirmed."
-            else:
-                status = "Sent your waiting message to Aishwarya on Telegram."
-            await context.bot.send_message(chat_id=config.ADMIN_USER_ID, text=status)
+        if enabled and config.is_authorized(config.ADMIN_USER_ID):
+            import relay_outbox
+            import assistant_state
+            # Migrate the old single pending message without losing it before persistence.
+            queued = pending("peek")
+            if queued:
+                import hashlib
+                relay_outbox.enqueue(config.ADMIN_USER_ID, uid, queued,
+                                     "legacy:" + hashlib.sha256(queued.encode()).hexdigest())
+                pending("take")
+            rows = assistant_state.get(config.ADMIN_USER_ID, "outbox", {})
+            for key, row in rows.items():
+                if row["status"] == "waiting" and row["recipient"] == uid:
+                    status = await relay_outbox.send(context.bot, key, deliver)
+                    await context.bot.send_message(chat_id=config.ADMIN_USER_ID, text=status)
         return True
 
     peer = AISHWARYA if uid == config.ADMIN_USER_ID else config.ADMIN_USER_ID
@@ -126,7 +140,11 @@ async def handle(update, context, transcript=None):
             if re.search(r"\b(?:send|sent|resend|repeat|message)\b", text, re.I) and (
                 re.search(r"\b(?:aishwarya|ishwarya|ayshorya|revanth|same message)\b", text, re.I)
             ):
-                waiting = pending("peek") if uid == config.ADMIN_USER_ID else None
+                import assistant_state
+                rows = assistant_state.get(config.ADMIN_USER_ID, "outbox", {})
+                waiting = any(row["status"] == "waiting" and row["sender"] == uid for row in rows.values())
+                if not waiting and uid == config.ADMIN_USER_ID:
+                    waiting = pending("peek")
                 status = "Your message is waiting for Aishwarya to connect." if waiting else "No message is queued."
                 await msg.reply_text(f"{status} To send on Telegram, say: Tell {NAMES[peer]} followed by your message.")
                 return True
@@ -141,18 +159,18 @@ async def handle(update, context, transcript=None):
     if len(outgoing.encode("utf-16-le")) // 2 > 4096:
         await msg.reply_text("Please shorten the message so it fits in one Telegram message.")
         return True
-    if not connection(AISHWARYA):
-        if uid == config.ADMIN_USER_ID:
-            previous = pending("save", body)
-            status = "An earlier message is already waiting." if previous else "Your message is waiting."
-            await msg.reply_text(status + " I can deliver it when Aishwarya sends ‘Connect me to Revanth’.")
-        else:
-            await msg.reply_text("To enable messaging, say: Connect me to Revanth")
+    linked = connection(AISHWARYA)
+    if not linked and uid != config.ADMIN_USER_ID:
+        await msg.reply_text("To enable messaging, say: Connect me to Revanth")
         return True
-    try:
-        await deliver(context.bot, uid, peer, body)
-    except TelegramError:
-        await msg.reply_text("Telegram delivery could not be confirmed.")
-    else:
-        await msg.reply_text(f"Sent to {NAMES[peer]} on Telegram.")
+    import relay_outbox
+    request_id = getattr(update, "update_id", None)
+    if request_id is None:
+        request_id = f"{update.effective_chat.id}:{msg.message_id}"
+    key, status = relay_outbox.enqueue(uid, peer, body, request_id)
+    if not linked:
+        await msg.reply_text("Your message is saved and waiting for Aishwarya to connect.")
+        return True
+    result = await relay_outbox.send(context.bot, key, deliver)
+    await msg.reply_text(result)
     return True

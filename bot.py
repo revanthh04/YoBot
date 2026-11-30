@@ -896,8 +896,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_msg:
         return
 
+    import checkin_service
     import telegram_relay
-    if await telegram_relay.handle(update, context):
+    try:
+        if await checkin_service.handle(update, context):
+            return
+        if not checkin_service.is_workflow_request(user_msg) and await telegram_relay.handle(update, context):
+            return
+    except Exception:
+        logger.warning("Telegram workflow failed; no automatic replay")
+        await update.message.reply_text("I could not verify that action. Check daily check-in status or telegram outbox before retrying.")
         return
 
     # Instant normalization for backslash commands & aliases (e.g. \Expense, \expenses, \sheet)
@@ -945,7 +953,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    reply = await asyncio.to_thread(ai_agent.query_agent, user_msg)
+    reply = await asyncio.to_thread(ai_agent.query_agent, user_msg, request_id=str(update.update_id))
     await send_rich_reply(update, reply)
 
 # Voice Note Handler (Transcribe -> Reason -> Speak back)
@@ -962,10 +970,13 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         transcript = await asyncio.to_thread(ai_agent.transcribe_audio, audio_data)
-        import telegram_relay
-        if await telegram_relay.handle(update, context, transcript):
+        import checkin_service
+        if await checkin_service.handle(update, context, transcript):
             return
-        reply_text = await asyncio.to_thread(ai_agent.query_agent, transcript)
+        import telegram_relay
+        if not checkin_service.is_workflow_request(transcript) and await telegram_relay.handle(update, context, transcript):
+            return
+        reply_text = await asyncio.to_thread(ai_agent.query_agent, transcript, request_id=str(update.update_id))
         warning = sheets_store.warning_text()
         if warning:
             if warning not in reply_text:
@@ -1083,6 +1094,8 @@ def main():
         job_queue.run_daily(scheduled_morning_briefing, time(hour=8, minute=0, tzinfo=tz))
         job_queue.run_daily(scheduled_evening_habits, time(hour=21, minute=0, tzinfo=tz))
         job_queue.run_repeating(check_reminders_job, interval=15, first=5)
+        import checkin_service
+        job_queue.run_repeating(checkin_service.tick, interval=60, first=30)
         job_queue.run_repeating(scheduled_sheets_sync_job, interval=1800, first=60)
         job_queue.run_repeating(recover_pending_save, interval=30, first=30, data={})
         logger.info("Daily proactive scheduled jobs & dynamic reminder engine registered.")

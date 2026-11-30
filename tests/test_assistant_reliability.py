@@ -1,0 +1,195 @@
+"""Dependency-free behavioural tests; use fake Telegram and isolated state only."""
+import asyncio
+from datetime import datetime, timezone
+import importlib.util
+import json
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+class ReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.config = ModuleType('config')
+        self.config.DATA_DIR = self.temp.name
+        self.config.ADMIN_USER_ID = 1
+        self.config.SHEETS_DURABLE_STORAGE = False
+        self.config.USER_TIMEZONE = 'Asia/Kolkata'
+        self.config.get_tz = lambda: timezone.utc
+        self.config.is_authorized = lambda uid: uid in (1, 2)
+        self.config.require_admin = lambda fn: fn
+        self.relay = ModuleType('telegram_relay')
+        self.relay.AISHWARYA = 2
+        self.relay.connection = lambda uid: True
+        telegram = ModuleType('telegram')
+        telegram.ForceReply = lambda **kw: kw
+        self.modules = patch.dict(sys.modules, {'config': self.config, 'telegram_relay': self.relay, 'telegram': telegram})
+        self.modules.start()
+        self.addCleanup(self.modules.stop)
+        for name in ('assistant_state', 'relay_outbox', 'checkin_service'):
+            spec = importlib.util.spec_from_file_location(name, ROOT / (name + '.py'))
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            setattr(self, name, module)
+        self.store = self.assistant_state
+
+    def test_state_survives_reload_and_keeps_users_separate(self):
+        self.store.remember(1, 'Tuesday', 'What time?')
+        self.store.remember(2, 'Private guest text', 'Guest reply')
+        spec = importlib.util.spec_from_file_location('reloaded_state', ROOT / 'assistant_state.py')
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        self.assertEqual(fresh.get(1, 'conversation')[0]['text'], 'Tuesday')
+        self.assertNotIn('Private guest text', json.dumps(fresh.get(1, 'conversation')))
+        for i in range(20):
+            fresh.remember(1, str(i), 'reply')
+        self.assertEqual(len(fresh.get(1, 'conversation')), 20)
+
+    def test_failed_transaction_does_not_partially_save(self):
+        self.store.set_value(1, 'value', 'original')
+        def bad(state):
+            state['value'] = 'changed'
+            raise RuntimeError('abort')
+        with self.assertRaises(RuntimeError):
+            self.store.mutate(1, bad)
+        self.assertEqual(self.store.get(1, 'value'), 'original')
+
+    def test_outbox_retains_uncertain_delivery_without_retry(self):
+        key, status = self.relay_outbox.enqueue(1, 2, 'hello', 10)
+        send = AsyncMock(side_effect=TimeoutError())
+        asyncio.run(self.relay_outbox.send(None, key, send))
+        asyncio.run(self.relay_outbox.send(None, key, send))
+        send.assert_awaited_once()
+        row = self.store.get(1, 'outbox')[key]
+        self.assertEqual(row['status'], 'delivery_uncertain')
+        self.assertEqual(row['body'], 'hello')
+
+    def test_duplicate_update_does_not_send_twice(self):
+        key, _ = self.relay_outbox.enqueue(1, 2, 'hello', 10)
+        same, _ = self.relay_outbox.enqueue(1, 2, 'hello', 10)
+        self.assertEqual(key, same)
+        send = AsyncMock(return_value=SimpleNamespace(message_id=55))
+        asyncio.run(self.relay_outbox.send(None, key, send))
+        asyncio.run(self.relay_outbox.send(None, same, send))
+        send.assert_awaited_once()
+        self.assertEqual(self.store.get(1, 'outbox')[key]['message_id'], 55)
+
+    def test_crash_after_claim_does_not_resend(self):
+        key, _ = self.relay_outbox.enqueue(1, 2, 'hello', 10)
+        self.store.mutate(1, lambda s: s['outbox'][key].update(status='sending'))
+        send = AsyncMock()
+        asyncio.run(self.relay_outbox.send(None, key, send))
+        send.assert_not_awaited()
+
+    def update(self, uid, text, original=None):
+        return SimpleNamespace(effective_user=SimpleNamespace(id=uid),
+            effective_chat=SimpleNamespace(type='private'),
+            message=SimpleNamespace(text=text, reply_text=AsyncMock(), reply_to_message=original))
+
+    def activate(self):
+        self.checkin_service.configure_daily_checkin()
+        self.store.mutate(1, lambda s: s['checkin'].update(status='active', accepted='2026-11-29T00:00:00+00:00'))
+
+    def test_proposal_requires_recipient_consent(self):
+        self.checkin_service.propose('tell Aishwarya every morning 8:30 and night 10:30 collect results', 2)
+        self.assertEqual(self.store.get(1, 'checkin')['status'], 'awaiting_consent')
+        ctx = SimpleNamespace(bot=SimpleNamespace(id=9, send_message=AsyncMock()))
+        asyncio.run(self.checkin_service.handle(self.update(1, 'accept daily check-in'), ctx))
+        self.assertEqual(self.store.get(1, 'checkin')['status'], 'awaiting_consent')
+        asyncio.run(self.checkin_service.handle(self.update(2, 'accept daily check-in'), ctx))
+        self.assertEqual(self.store.get(1, 'checkin')['status'], 'active')
+        ctx.bot.send_message.assert_not_awaited()
+
+    def test_one_scheduled_prompt_and_reply_collection(self):
+        self.activate()
+        ctx = SimpleNamespace(bot=SimpleNamespace(id=9, send_message=AsyncMock(return_value=SimpleNamespace(message_id=55))))
+        now = datetime(2026, 11, 30, 8, 31, tzinfo=timezone.utc)
+        with patch.object(self.checkin_service, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            asyncio.run(self.checkin_service.tick(ctx))
+            asyncio.run(self.checkin_service.tick(ctx))
+        ctx.bot.send_message.assert_awaited_once()
+        original = SimpleNamespace(from_user=SimpleNamespace(id=9), message_id=55,
+                                   text='YoBot daily check-in — 2026-11-30 morning')
+        asyncio.run(self.checkin_service.handle(self.update(2, 'Solve ten Java problems', original), ctx))
+        self.assertEqual(self.store.get(1, 'checkin')['responses']['2026-11-30 morning'], 'Solve ten Java problems')
+
+    def test_stopped_or_disconnected_workflow_sends_nothing(self):
+        self.activate()
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+        with patch.object(self.checkin_service, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 30, 8, 31, tzinfo=timezone.utc)
+            self.relay.connection = lambda uid: False
+            asyncio.run(self.checkin_service.tick(ctx))
+            self.relay.connection = lambda uid: True
+            self.checkin_service.stop_daily_checkin()
+            asyncio.run(self.checkin_service.tick(ctx))
+        ctx.bot.send_message.assert_not_awaited()
+
+    def test_old_prompt_cannot_be_attached_to_new_workflow(self):
+        self.activate()
+        original = SimpleNamespace(from_user=SimpleNamespace(id=9), message_id=99, text='YoBot daily check-in — old')
+        update = self.update(2, 'old reply', original)
+        asyncio.run(self.checkin_service.handle(update, SimpleNamespace(bot=SimpleNamespace(id=9))))
+        self.assertEqual(self.store.get(1, 'checkin')['responses'], {})
+
+    def test_cloud_write_failure_does_not_fall_back_to_local_success(self):
+        self.config.SHEETS_DURABLE_STORAGE = True
+        fake = ModuleType('sheets_store')
+        fake.connect = Mock(side_effect=RuntimeError('unavailable'))
+        with patch.dict(sys.modules, {'sheets_store': fake}):
+            with self.assertRaises(RuntimeError):
+                self.store.set_value(1, 'test', 'value')
+            self.store.set_value(2, 'private', 'guest')
+        self.config.SHEETS_DURABLE_STORAGE = False
+        self.assertIsNone(self.store.get(1, 'test'))
+        self.assertEqual(self.store.get(2, 'private'), 'guest')
+
+    def test_cloud_update_consumes_previous_revision_atomically(self):
+        self.config.SHEETS_DURABLE_STORAGE = True
+        fake = ModuleType('sheets_store')
+        api = Mock()
+        service = Mock()
+        service.spreadsheets.return_value = api
+        fake.connect = lambda: (service, 'workbook')
+        fake.metadata = lambda *args: {'sheets': [{'properties': {'title': '_assistant_state', 'sheetId': 42}}]}
+        api.values.return_value.get.return_value.execute.return_value = {'values': [[json.dumps({
+            'owner': 1, 'revision': 'old_revision', 'state': {'value': 'before'}})]]}
+        with patch.dict(sys.modules, {'sheets_store': fake}):
+            self.store.set_value(1, 'value', 'after')
+        requests = api.batchUpdate.call_args.kwargs['body']['requests']
+        self.assertEqual(requests[0]['addNamedRange']['namedRange']['namedRangeId'],
+                         'assistant_consumed_old_revision')
+        payload = ''.join(row['values'][0]['userEnteredValue']['stringValue']
+                          for row in requests[1]['updateCells']['rows'])
+        self.assertEqual(json.loads(payload)['state']['value'], 'after')
+        self.assertNotEqual(json.loads(payload)['revision'], 'old_revision')
+        api.batchUpdate.assert_called_once()
+
+    def test_cloud_read_does_not_write_or_create_state(self):
+        self.config.SHEETS_DURABLE_STORAGE = True
+        fake = ModuleType('sheets_store')
+        service = Mock()
+        fake.connect = lambda: (service, 'workbook')
+        fake.metadata = lambda *args: {'sheets': []}
+        with patch.dict(sys.modules, {'sheets_store': fake}):
+            self.assertEqual(self.store.get(1, 'missing', []), [])
+        service.spreadsheets.assert_not_called()
+
+    def test_late_wake_does_not_send_stale_checkin(self):
+        self.activate()
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+        with patch.object(self.checkin_service, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 30, 11, 0, tzinfo=timezone.utc)
+            asyncio.run(self.checkin_service.tick(ctx))
+        ctx.bot.send_message.assert_not_awaited()
+
+if __name__ == '__main__':
+    unittest.main()

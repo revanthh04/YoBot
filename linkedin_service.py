@@ -26,13 +26,15 @@ def handle_post_reply(text):
     if not config.is_admin(config.get_current_user_id()):
         return "LinkedIn is restricted to the bot owner."
     with _draft_lock:
+        import assistant_state
+        assistant_state.set_value(config.get_current_user_id(), "linkedin_draft", None)
         draft = _drafts.pop(config.get_current_user_id(), None)
     if not draft:
         return "No LinkedIn post is awaiting confirmation. Describe the post first."
     if choice == "cancel linkedin":
         return "LinkedIn draft cancelled. Nothing was published."
     fingerprint = hashlib.sha256(config.LINKEDIN_ACCESS_TOKEN.encode()).hexdigest()
-    if draft["expires"] < time.monotonic() or draft["account"] != fingerprint:
+    if draft["expires"] < time.time() or draft["account"] != fingerprint:
         return "That LinkedIn preview expired or the connected account changed. Create a new preview before publishing."
     # Consume confirmation before I/O. An uncertain POST must never auto-retry.
     return _publish_post(draft["text"])
@@ -126,7 +128,7 @@ def post_to_linkedin(text: str) -> str:
     text = text.strip()
     if not text or len(text) > 3000:
         return "Please provide a LinkedIn post between 1 and 3,000 characters. Nothing was published."
-    draft = {"text": text, "expires": time.monotonic() + 1800,
+    draft = {"text": text, "expires": time.time() + 1800,
              "account": hashlib.sha256(config.LINKEDIN_ACCESS_TOKEN.encode()).hexdigest()}
     with _draft_lock:
         _drafts[config.get_current_user_id()] = draft

@@ -172,3 +172,50 @@ Branding is now **YoBot**, including the GitHub repository and Render service.
 The existing Render hostname is retained for Telegram webhooks and Google OAuth
 callbacks. `JARVIS_DATA_DIR` and `JARVIS_PERSISTENT_DISK` remain accepted as legacy
 aliases; new installations should use `YOBOT_DATA_DIR` and `YOBOT_PERSISTENT_DISK`.
+
+### Reliability update (prepared November 30, 2026)
+
+Recent dialogue (20 messages), pending email/LinkedIn drafts, reminder follow-ups,
+Telegram outbox records, and daily check-in state now survive process restarts.
+The owner uses a separate hidden `_assistant_state` tab when
+`SHEETS_DURABLE_STORAGE=true`; guest conversation state stays in
+`YOBOT_DATA_DIR/assistant_state.db` and requires persistent disk storage to survive
+host replacement. Guest conversations are never copied to the owner's workbook.
+The explicitly accepted paired check-in stores its replies in the owner's workbook.
+Do not run multiple bot instances. Conflicting state writes fail closed.
+
+The new state worksheet is created on the first authorized state write. Existing
+recovery tabs are unchanged. Cloud errors do not silently switch to local-only
+success. Do not manually edit the state tab or its revision markers. The store
+uses the existing Sheets connection and requires no new credentials.
+
+Ask for Aishwarya's daily check-in with both times (for example 8:30 AM and 10:30 PM).
+The morning prompt requests today's plan; the evening prompt requests results,
+a short daily summary, and tomorrow's plan. The proposal sends no invitation.
+Aishwarya must already be an allowed user, connect to Revanth, and send
+`accept daily check-in` in her own private bot chat. Replies are shared with
+Revanth. Either participant can send `stop daily check-in` or
+`daily check-in status`. A schedule change requires stopping and proposing again.
+Prompts are delivered only within 30 minutes of their scheduled time; downtime
+outside that window causes a skipped prompt, not a stale catch-up message.
+Only replies to a recognized check-in prompt are collected (text or transcribed
+voice). Retention is bounded to the last 60 prompts. Use status to review replies;
+automatic summary forwarding is not part of this update.
+
+Telegram messages have a durable outbox with delivery states. Send
+`telegram outbox` to review recent entries. A timeout or crash after claiming a
+message is treated as uncertain and is not automatically retried, because
+Telegram does not supply an idempotency key for message sends. Check the recipient
+chat before sending it again. Successful sends retain their Telegram message ID.
+A disconnect pauses delivery. Previously queued legacy messages migrate when the
+recipient reconnects. Runtime records and backups are excluded from future source
+commits; historical Git objects must be addressed separately.
+
+The AI no longer replays a failed request against another model after possible
+tool execution. Telegram update IDs also prevent immediate duplicate processing
+(the latest 100 requests per user are retained). This does not guarantee exactly-once
+execution for all external APIs or repeated requests with new update IDs.
+
+Validation: `python -m unittest discover -s tests -p test_assistant_reliability.py -v`
+runs dependency-free behaviour checks. Run the complete existing `python test_suite.py`
+after installing requirements before deployment. Never use `--live` for offline QA.

@@ -15,28 +15,34 @@ def conversational_reminder(text, new_request):
     """Hold an unscheduled request until the same user supplies a time."""
     uid = config.get_current_user_id()
     with _unfinished_lock:
-        pending = _unfinished.get(uid)
-        if pending and pending[0] <= time.monotonic():
+        import assistant_state
+        pending = _unfinished.get(uid) or assistant_state.get(uid, "pending_reminder")
+        if pending and pending[0] <= time.time():
             _unfinished.pop(uid, None)
+            assistant_state.set_value(uid, "pending_reminder", None)
             pending = None
         if new_request:
             _unfinished.pop(uid, None)
+            assistant_state.set_value(uid, "pending_reminder", None)
             result = create_reminder(message=text)
             if "id" in result:
                 return result["status"]
-            _unfinished[uid] = (time.monotonic() + 600, _clean_reminder_message(text))
+            _unfinished[uid] = (time.time() + 600, _clean_reminder_message(text))
+            assistant_state.set_value(uid, "pending_reminder", _unfinished[uid])
             return "What time should I remind you? Reply with a time like 5 pm, or cancel."
         if not pending:
             return None
         if text.lower() in ("cancel", "cancel reminder"):
-            _unfinished.pop(uid)
+            _unfinished.pop(uid, None)
+            assistant_state.set_value(uid, "pending_reminder", None)
             return "Reminder cancelled."
         match = re.fullmatch(r"(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?|in\s+\d+\s*(?:mins?|minutes?|hours?))", text, re.I)
         if not match:
             return None
         result = create_reminder(message=pending[1], time_str=match.group(1))
         if "id" in result:
-            _unfinished.pop(uid)
+            _unfinished.pop(uid, None)
+            assistant_state.set_value(uid, "pending_reminder", None)
         return result["status"]
 
 _creation_receipt = contextvars.ContextVar("reminder_creation_receipt", default=None)
@@ -128,7 +134,7 @@ def create_reminder(
 ) -> dict:
     """
     Creates a one-time or recurring reminder.
-    
+
     Parameters:
     - message: Content to remind about (e.g., 'Drink water', 'Team sync').
     - delay_minutes: Delay until first reminder in minutes.
@@ -404,7 +410,7 @@ def reschedule_recurring_reminder(reminder_id: int, interval_minutes: int) -> st
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("""
-        UPDATE reminders 
+        UPDATE reminders
         SET remind_at = ?, last_triggered_at = ?, triggered = 0
         WHERE id = ?
     """, (next_remind_iso, now_iso, reminder_id))
@@ -451,17 +457,17 @@ def stop_recurring_reminders(keyword: str = "", user_id: int = None) -> dict:
     if keyword and keyword.strip().lower() != "all":
         search_kw = f"%{keyword.strip().lower()}%"
         c.execute("""
-            UPDATE reminders 
-            SET triggered = 1 
+            UPDATE reminders
+            SET triggered = 1
             WHERE user_id = ? AND triggered = 0 AND is_recurring = 1 AND LOWER(message) LIKE ?
         """, (user_id, search_kw))
     else:
         c.execute("""
-            UPDATE reminders 
-            SET triggered = 1 
+            UPDATE reminders
+            SET triggered = 1
             WHERE user_id = ? AND triggered = 0 AND is_recurring = 1
         """, (user_id,))
-    
+
     rows_affected = c.rowcount
     conn.commit()
     conn.close()
@@ -519,8 +525,8 @@ def list_active_reminders(user_id: int = None) -> list:
     c = conn.cursor()
     c.execute("""
         SELECT id, message, remind_at, repeat_interval_minutes, is_recurring
-        FROM reminders 
-        WHERE user_id = ? AND triggered = 0 
+        FROM reminders
+        WHERE user_id = ? AND triggered = 0
         ORDER BY remind_at ASC
     """, (user_id,))
     rows = c.fetchall()

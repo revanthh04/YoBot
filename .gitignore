@@ -9,3 +9,13 @@ credentials.json
 *.png
 storage-migration-*.json
 google-accounts*.db
+
+# Private runtime state (never commit personal records)
+*.db
+*.db-*
+*.sqlite*
+data_vault_backup.json
+sheets_config.json
+qa_inspection_report.json
+*.log
+.venv/

@@ -154,6 +154,8 @@ def handle_email_reply(text: str, rewrite):
         if choice in ("send", "send email", "confirm send"):
             if draft["stage"] != "confirm":
                 return "Please choose formal, informal, or warm/personal first. I'll show the draft before sending."
+            import assistant_state
+            assistant_state.set_value(uid, "email_draft", None)
             del _drafts[uid]  # Consume approval before I/O; never auto-retry an uncertain send.
             try:
                 result = _deliver_email(draft["to"], draft["subject"], draft["body"])
