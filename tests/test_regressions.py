@@ -135,15 +135,27 @@ class AccessTests(IsolatedTest):
         async def failing(update, context):
             self.assertEqual(config.get_current_user_id(), OTHER)
             raise RuntimeError("handler failed")
-        update = SimpleNamespace(effective_user=SimpleNamespace(id=OTHER, first_name="Guest"))
+        update = SimpleNamespace(effective_chat=SimpleNamespace(type="private"), effective_user=SimpleNamespace(id=OTHER, first_name="Guest"))
         async def run():
             with self.assertRaises(RuntimeError):
                 await failing(update, None)
             self.assertEqual(config.get_current_user_id(), config.ADMIN_USER_ID)
         asyncio.run(run())
 
+    def test_personal_commands_only_run_in_private_chats(self):
+        for chat_type in ("group", "supergroup", "channel"):
+            with self.subTest(chat_type=chat_type):
+                update = SimpleNamespace(effective_user=SimpleNamespace(id=OTHER, first_name="Guest"),
+                                         effective_chat=SimpleNamespace(type=chat_type),
+                                         message=SimpleNamespace(reply_text=AsyncMock()))
+                with patch.object(bot.expenses_service, "get_monthly_summary", wraps=bot.expenses_service.get_monthly_summary) as read:
+                    asyncio.run(bot.cmd_expenses(update, SimpleNamespace(args=[])))
+                    read.assert_not_called()
+                self.assertIn("private YoBot chat", update.message.reply_text.await_args.args[0])
+
     def test_private_commands_deny_guest(self):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=OTHER, first_name="Guest"),
+                                 effective_chat=SimpleNamespace(type="private"),
                                  message=SimpleNamespace(reply_text=AsyncMock()))
         for name in ("cmd_agenda", "cmd_emails", "cmd_linkedin", "cmd_sheets", "cmd_syncsheets"):
             asyncio.run(getattr(bot, name)(update, SimpleNamespace(args=[])))
@@ -203,25 +215,28 @@ class ReminderTests(IsolatedTest):
         vault = json.loads(Path(backup_service.VAULT_FILE).read_text(encoding="utf-8"))
         self.assertIn("11:30:00", vault["tables"]["reminders"][0]["remind_at"])
 
-    def test_failed_delivery_preserves_due_reminder(self):
-        rem = {"id": 1, "user_id": OTHER, "message": "Budget < 50 & lunch", "is_recurring": False}
-        with patch.object(SERVICES["reminders"], "get_due_reminders", return_value=[rem]), \
-             patch.object(SERVICES["reminders"], "mark_reminder_triggered") as mark:
-            ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError("offline"))))
-            asyncio.run(bot.check_reminders_job(ctx))
-            mark.assert_not_called()
-            self.assertIn("Budget &lt; 50 &amp; lunch", ctx.bot.send_message.call_args.kwargs["text"])
+    def test_failed_delivery_escapes_text_and_records_no_success(self):
+        service = SERVICES["reminders"]
+        self.freeze_reminders(13, 0)
+        service.create_reminder("Budget < 50 & lunch", delay_minutes=2)
+        self.freeze_reminders(13, 3)
+        send = AsyncMock(side_effect=RuntimeError("offline"))
+        asyncio.run(bot.check_reminders_job(SimpleNamespace(bot=SimpleNamespace(send_message=send))))
+        self.assertIn("Budget &lt; 50 &amp; lunch", send.await_args.kwargs["text"])
+        self.assertIsNone(service.get_reminder_history()[0]["last_delivered_at"])
 
-    def test_recurring_delivery_only_advances_after_success(self):
-        rem = {"id": 1, "user_id": OTHER, "message": "Water", "is_recurring": True, "repeat_interval_minutes": 20}
-        with patch.object(SERVICES["reminders"], "get_due_reminders", return_value=[rem]), \
-             patch.object(SERVICES["reminders"], "reschedule_recurring_reminder") as advance:
-            ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError("offline"))))
-            asyncio.run(bot.check_reminders_job(ctx))
-            advance.assert_not_called()
-            ctx.bot.send_message.side_effect = None
-            asyncio.run(bot.check_reminders_job(ctx))
-            advance.assert_called_once_with(1, 20)
+    def test_recurring_delivery_advances_once_after_telegram_acknowledges(self):
+        service = SERVICES["reminders"]
+        self.freeze_reminders(13, 0)
+        service.create_reminder("Drink water every 20 minutes")
+        self.freeze_reminders(13, 20)
+        send = AsyncMock()
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=send))
+        asyncio.run(bot.check_reminders_job(ctx))
+        asyncio.run(bot.check_reminders_job(ctx))
+        send.assert_awaited_once()
+        self.assertIn("13:40:00", service.list_active_reminders()[0]["raw_remind_at"])
+        self.assertIn("13:20:00", service.get_reminder_history()[0]["last_delivered_at"])
 
 
 class BackupTests(IsolatedTest):
@@ -273,6 +288,7 @@ class RoutingAndJobsTests(IsolatedTest):
     def test_speak_failure_returns_full_text_in_chunks(self):
         text = "hello " * 800
         update = SimpleNamespace(effective_user=SimpleNamespace(id=OTHER, first_name="Guest"),
+                                 effective_chat=SimpleNamespace(type="private"),
                                  message=SimpleNamespace(reply_voice=AsyncMock(), reply_text=AsyncMock()))
         ctx = SimpleNamespace(args=[text])
         with patch.object(bot.voice_service, "text_to_speech", new=AsyncMock(side_effect=RuntimeError("offline"))):
@@ -285,6 +301,7 @@ class RoutingAndJobsTests(IsolatedTest):
     def test_explanation_of_send_instruction_never_reaches_relay(self):
         text = "What happens if I say tell Aishwarya hello?"
         update = SimpleNamespace(effective_user=SimpleNamespace(id=config.ADMIN_USER_ID, first_name="Owner"),
+                                 effective_chat=SimpleNamespace(type="private"),
                                  message=SimpleNamespace(text=text, reply_to_message=None))
         model = SimpleNamespace(text='{"route":"answer","reply":"That command would send a message."}')
         with patch.object(ai_agent.genai_client.models, "generate_content", return_value=model), patch.object(
@@ -308,6 +325,64 @@ class RoutingAndJobsTests(IsolatedTest):
                 asyncio.run(bot.handle_voice(update, ctx))
         query.assert_called_once_with("Remember this", request_id="9001")
         update.message.reply_text.assert_any_await("Saved your note")
+
+    def test_forgetchat_clears_only_confirming_users_dialogue_and_cached_answers(self):
+        import assistant_state as state
+        state.remember(OTHER, 'private question', 'private answer')
+        state.remember(THIRD, 'second question', 'second answer')
+        state.set_value(OTHER, 'requests', {'42': {'status': 'completed', 'reply': 'private answer'}})
+        state.set_value(OTHER, 'email_draft', {'body': 'draft to keep'})
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=OTHER, first_name='Guest'),
+                                 effective_chat=SimpleNamespace(type='private'),
+                                 message=SimpleNamespace(reply_text=AsyncMock()))
+        with patch.dict(ai_agent.chat_sessions, {OTHER: object(), THIRD: object()}, clear=True):
+            handler = getattr(bot, 'cmd_forgetchat', None)
+            self.assertIsNotNone(handler, 'Users need a private chat memory command')
+            asyncio.run(handler(update, SimpleNamespace(args=[])))
+            self.assertIn('/forgetchat confirm', update.message.reply_text.await_args.args[0])
+            self.assertTrue(state.get(OTHER, 'conversation'))
+            asyncio.run(handler(update, SimpleNamespace(args=['confirm'])))
+            self.assertEqual(state.get(OTHER, 'conversation', []), [])
+            self.assertEqual(state.get(OTHER, 'requests'), {'42': {'status': 'completed'}})
+            self.assertEqual(state.get(OTHER, 'email_draft'), {'body': 'draft to keep'})
+            self.assertNotIn(OTHER, ai_agent.chat_sessions)
+            self.assertIn(THIRD, ai_agent.chat_sessions)
+            self.assertTrue(state.get(THIRD, 'conversation'))
+            with config.user_context(OTHER), patch.object(ai_agent, '_query_agent') as execute:
+                replay = ai_agent.query_agent('private question', request_id='42')
+                self.assertNotIn('private answer', replay)
+                execute.assert_not_called()
+
+    def test_action_receipt_drafts_and_history_commit_together(self):
+        import assistant_state
+        uid = config.ADMIN_USER_ID
+        def action(_):
+            bot.gmail_service._drafts[uid] = {'subject': 'review me'}
+            return 'Draft prepared'
+        original = assistant_state.mutate
+        def fail_final(owner, change):
+            def transaction(state):
+                result = change(state)
+                if state.get('requests', {}).get('123', {}).get('status') == 'completed':
+                    raise RuntimeError('failed final save')
+                return result
+            return original(owner, transaction)
+        with patch.object(ai_agent, '_query_agent', side_effect=action) as execute:
+            with patch.object(assistant_state, 'mutate', side_effect=fail_final):
+                self.assertIn('could not verify', ai_agent.query_agent('prepare email', request_id='123'))
+            self.assertEqual(assistant_state.get(uid, 'conversation', []), [])
+            self.assertIsNone(assistant_state.get(uid, 'email_draft'))
+            self.assertIn('already started', ai_agent.query_agent('prepare email', request_id='123'))
+            execute.assert_called_once()
+
+    def test_completed_request_reuses_receipt_and_records_one_turn(self):
+        import assistant_state
+        with patch.object(ai_agent, '_query_agent', return_value='Saved') as execute:
+            for _ in range(2):
+                self.assertEqual(ai_agent.query_agent('Add a note', request_id='24'), 'Saved')
+            execute.assert_called_once()
+        turns = assistant_state.get(config.ADMIN_USER_ID, 'conversation')
+        self.assertEqual([turn['text'] for turn in turns], ['Add a note', 'Saved'])
 
     def test_code_formatting_does_not_leak_internal_placeholders(self):
         result = bot.markdown_to_telegram_html("Notice: `yobot-bot` exceeded memory.\n```\na < b\n```")
@@ -402,6 +477,35 @@ class RoutingAndJobsTests(IsolatedTest):
         self.assertEqual(SERVICES["expenses"].get_monthly_summary()["total_expenditure"], 50)
         with closing(sqlite3.connect(SERVICES["habits"].DB_FILE)) as conn:
             self.assertEqual(conn.execute("SELECT log_date FROM habit_logs").fetchone()[0], "2026-12-01")
+
+
+class PersonalRecordTests(IsolatedTest):
+    def test_invalid_amounts_never_enter_the_ledger(self):
+        for amount in ('unknown', None, float('inf'), float('nan'), True):
+            with self.subTest(amount=amount):
+                result = SERVICES['expenses'].log_expense(amount)
+                self.assertIn('error', result)
+        self.assertEqual(SERVICES['expenses'].get_recent_expenses(), [])
+
+    def test_receipt_needs_a_readable_amount_before_saving(self):
+        for parsed in ({'description': 'Lunch'}, {'amount': 'unknown'}, {'amount': 'Infinity'}):
+            with self.subTest(parsed=parsed), patch.object(ai_agent, 'analyze_image', return_value=json.dumps(parsed)):
+                self.assertFalse(ai_agent.parse_receipt_image(b'fixture')['success'])
+        self.assertEqual(SERVICES['expenses'].get_recent_expenses(), [])
+        with patch.object(ai_agent, 'analyze_image', return_value='{"amount": 250.5, "description": "Lunch"}'):
+            self.assertTrue(ai_agent.parse_receipt_image(b'fixture')['success'])
+        self.assertEqual(SERVICES['expenses'].get_recent_expenses()[0]['amount'], 250.5)
+
+    def test_ambiguous_book_or_invalid_page_preserves_reading_progress(self):
+        books = SERVICES['books']
+        for title in ('Python', 'Python Cookbook'):
+            books.add_book(title)
+        self.assertIn('id', books.update_book_progress('Python', 40))
+        for title, page in [('Pyth', 20), ('%', 20), ('', 20), ('Python', -1), ('Python', 'unknown'), ('Python', 2.5)]:
+            with self.subTest(title=title, page=page):
+                self.assertIn('error', books.update_book_progress(title, page))
+        self.assertEqual({b['title']: b['current_page'] for b in books.list_books()}, {'Python': 40, 'Python Cookbook': 0})
+        self.assertEqual(books.update_book_progress('cookbook', 12)['current_page'], 12)
 
 
 class SheetsTests(IsolatedTest):

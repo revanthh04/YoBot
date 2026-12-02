@@ -32,8 +32,8 @@ Choose the snippet variation that matches the specific role you are applying for
 > **YoBot — Resilient Cloud-Native Telegram AI Service** | *Python 3.13, Asyncio, python-telegram-bot, SQLite, REST APIs*
 > • Engineered a high-throughput, asynchronous Telegram service using `python-telegram-bot` (v20+) and Python 3.13, processing multimodal inputs (text, voice audio, image receipts) in sub-second response times.
 > • Designed a self-healing **Recurring Reminder Engine** supporting natural-language temporal parsing (`every 20 mins`, `every hour`, `daily`), smart 12-hour AM/PM context resolution, and non-blocking background task scheduling.
-> • Created **Data Guardian**, an automated JSON vault snapshot & recovery subsystem that guarantees 100% data persistence across ephemeral Docker container restarts and cloud redeployments.
-> • Engineered a 24/7 background keep-alive heartbeat daemon that resets serverless cloud inactivity idle timers, eliminating cold-start latency and service timeouts.
+> • Created **Data Guardian**, an automated JSON vault snapshot and recovery subsystem. The owner can also recover verified records from the configured Google workbook after host replacement.
+> • Implemented Telegram webhooks so incoming messages can wake the service after idle periods.
 
 #### Option C: Compact / 3-Bullet Universal Format (Best for 1-page General SWE Resume)
 > **YoBot — Autonomous AI Executive Assistant & Cloud Bot** *(Python, Gemini, OpenAI, Asyncio, SQLite)*
@@ -55,13 +55,13 @@ Choose the snippet variation that matches the specific role you are applying for
   1. Smart 12-hour ambiguity resolution: Automatically tests if candidate PM time (`h + 12`) is ahead in the current day before defaulting to next morning.
   2. Recurring interval engine: Added `repeat_interval_minutes` and `is_recurring`. When a reminder triggers, `reschedule_recurring_reminder()` automatically calculates the next timestamp (`now + interval`) and preserves the active state until stopped via natural language keyword matching or `/remind stop`.
 
-#### 3. Zero-Data-Loss on Ephemeral Cloud Containers (Data Guardian Vault)
+#### 3. Recovery on Ephemeral Cloud Containers (Data Guardian Vault)
 - **Problem:** Serverless and ephemeral cloud containers (e.g., Render) reset their local disk upon redeployment, wiping SQLite database files.
-- **Solution:** Created `backup_service.py` (**Data Guardian**), which snapshots all 6 SQLite databases into a portable JSON vault after every transaction. On container boot, `restore_all_databases()` automatically inspects, migrates schemas, and re-populates the database tables, guaranteeing 100% state persistence across server restarts.
+- **Solution:** Created `backup_service.py` (**Data Guardian**), which snapshots all 6 SQLite databases into a portable JSON vault after every transaction. On container boot, `restore_all_databases()` automatically inspects, migrates schemas, and re-populates the database tables, when the vault is available. Owner records also support recovery from the configured Google workbook.
 
 #### 4. Mitigating Cloud Sleep (15-Minute Inactivity Spin-Down)
 - **Problem:** Render's free tier spins down containers after 15 minutes of zero incoming HTTP traffic, freezing background polling and scheduler threads.
-- **Solution:** Embedded a lightweight HTTP server (`HealthCheckHandler` on port 8080) and a daemonized self-pinger thread that sends a keep-alive request every 8 minutes. This generates genuine incoming HTTP traffic, perpetually resetting the idle timer and ensuring 24/7 reminder execution.
+- **Solution:** Added a public HTTP endpoint for Telegram webhooks and service health. Scheduled work can resume after the process wakes.
 
 #### 5. Multi-Tenant Data Isolation & LLM Hallucination Mitigation
 - **Problem:** LLMs in function calling frequently hallucinate default parameters (e.g., passing `user_id = 1`), which causes query mismatches or data leakage between shared users.
@@ -75,13 +75,13 @@ Choose the snippet variation that matches the specific role you are applying for
 - **Situation:** Users reported that setting a recurring reminder (e.g., *"remind me every 20 mins to drink water"*) fired only once and then stopped repeating.
 - **Task:** Re-engineer the scheduling lifecycle to support arbitrary recurring frequencies, natural language cancellation, and fault-tolerant time parsing.
 - **Action:** Analyzed `bot.py` and `reminders_service.py`, identified that the job queue was setting `triggered = 1` permanently. Designed an auto-rescheduling mechanism that calculates `now + timedelta(minutes=interval)`, built regular-expression parsers for intervals (`every X mins`, `hourly`, `daily`), and created a smart 12-hour heuristic for evening reminders.
-- **Result:** Successfully tested across all edge cases; recurring reminders repeat indefinitely with 100% reliability, verifiable via synthetic test suites.
+- **Result:** Offline tests cover repeat intervals, advancement after delivery and pending state after a send failure.
 
 #### Story 2: Architecting Cloud Resilience on Ephemeral Hosting
 - **Situation:** Deploying an SQLite-based bot to Render caused data loss whenever Render rebuilt or recycled the application container.
 - **Task:** Implement database durability without paying for expensive managed relational databases.
-- **Action:** Created **Data Guardian**, an automated atomic JSON vault snapshotting service that synchronizes after every write and auto-restores tables on container startup. Paired this with an 8-minute self-heartbeat pinger to defeat the 15-minute container freeze.
-- **Result:** 100% data retention across container reboots and 0 cold-start delays for Telegram user commands.
+- **Action:** Created **Data Guardian**, an automated atomic JSON vault snapshotting service that synchronizes after every write and auto-restores tables on container startup. Incoming Telegram webhooks can wake an idle instance.
+- **Result:** Offline tests cover restoring owner records and waking through the Telegram webhook. Cold starts can delay delivery, and guest records require separate durable storage.
 
 ---
 

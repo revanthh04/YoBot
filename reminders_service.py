@@ -1,9 +1,11 @@
 import sqlite3
+from contextlib import closing
 import os
 import re
 from datetime import datetime, timedelta
 import pytz
 import config
+from reminder_status import PENDING, CLOSED, UNCERTAIN, REJECTED, RETRY_DUE, delivery_description
 import contextvars
 import time
 import threading
@@ -11,8 +13,51 @@ import threading
 _unfinished = {}
 _unfinished_lock = threading.RLock()
 
+def is_unscheduled_request(text):
+    # A standalone reminder subject can be collected offline. Leave scheduling
+    # expressions and compound instructions to the normal interpreter.
+    subject = re.fullmatch(r"(?:please\s+)?remind me to ([\w '’-]+)[.!]?", text.strip(), re.I)
+    if not subject:
+        return False
+    return not re.search(
+        r"\d|\b(?:at|in|after|within|before|every|daily|weekly|tomorrow|today|tonight|"
+        r"morning|afternoon|evening|noon|midnight|next|on|later|if|unless|when|and|then)\b",
+        subject[1], re.I)
+
+
+def reply_time(text):
+    text = text.strip().casefold()
+    clock = r"(\d{1,2}(?::\d{2})?)"
+    period = r"(morning|afternoon|evening)"
+    match = re.fullmatch(period + r"\s+(?:at\s+)?" + clock, text)
+    if match:
+        part, value = match.groups()
+    else:
+        match = re.fullmatch(r"(?:at\s+)?" + clock + r"\s+in the\s+" + period, text)
+        if not match:
+            plain = re.fullmatch(r"(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?|in\s+\d+\s*(?:mins?|minutes?|hours?))", text)
+            return plain[1] if plain else None
+        value, part = match.groups()
+    return value + (" am" if part == "morning" else " pm")
+
+
+def is_draft_cancel(text):
+    return text.strip().casefold() in ("cancel", "cancel reminder", "no cancel", "no cancle", "cancle")
+
+
+def has_pending_reminder():
+    import assistant_state
+    uid = config.get_current_user_id()
+    with _unfinished_lock:
+        pending = _unfinished.get(uid) or assistant_state.get(uid, "pending_reminder")
+        return bool(pending and pending[0] > time.time())
+
+
 def conversational_reminder(text, new_request):
     """Hold an unscheduled request until the same user supplies a time."""
+    time_str = None if new_request else reply_time(text)
+    if not new_request and not time_str and not is_draft_cancel(text):
+        return None
     uid = config.get_current_user_id()
     with _unfinished_lock:
         import assistant_state
@@ -27,22 +72,23 @@ def conversational_reminder(text, new_request):
             result = create_reminder(message=text)
             if "id" in result:
                 return result["status"]
-            _unfinished[uid] = (time.time() + 600, _clean_reminder_message(text))
-            assistant_state.set_value(uid, "pending_reminder", _unfinished[uid])
+            pending = (time.time() + 600, _clean_reminder_message(text))
+            assistant_state.set_value(uid, "pending_reminder", pending)
+            _unfinished[uid] = pending
             return "What time should I remind you? Reply with a time like 5 pm, or cancel."
         if not pending:
             return None
-        if text.lower() in ("cancel", "cancel reminder"):
-            _unfinished.pop(uid, None)
-            assistant_state.set_value(uid, "pending_reminder", None)
+        # Consume the durable draft before inserting a reminder. A failed or
+        # uncertain write must not leave both a new reminder and a reusable draft.
+        _unfinished.pop(uid, None)
+        assistant_state.set_value(uid, "pending_reminder", None)
+        if is_draft_cancel(text):
             return "Reminder cancelled."
-        match = re.fullmatch(r"(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?|in\s+\d+\s*(?:mins?|minutes?|hours?))", text, re.I)
-        if not match:
-            return None
-        result = create_reminder(message=pending[1], time_str=match.group(1))
-        if "id" in result:
-            _unfinished.pop(uid, None)
-            assistant_state.set_value(uid, "pending_reminder", None)
+        result = create_reminder(message=pending[1], time_str=time_str)
+        if "id" not in result:
+            # A rejected time wrote no reminder. Keep the original subject.
+            assistant_state.set_value(uid, "pending_reminder", pending)
+            _unfinished[uid] = pending
         return result["status"]
 
 _creation_receipt = contextvars.ContextVar("reminder_creation_receipt", default=None)
@@ -338,7 +384,7 @@ def reconcile_overdue_at_startup() -> dict:
     conn = sqlite3.connect(DB_FILE)
     try:
         with conn:
-            rows = conn.execute("SELECT id, remind_at, is_recurring, repeat_interval_minutes, user_id FROM reminders WHERE triggered = 0").fetchall()
+            rows = conn.execute("SELECT id, remind_at, is_recurring, repeat_interval_minutes, user_id FROM reminders WHERE triggered IN (?, ?)", (PENDING, RETRY_DUE)).fetchall()
             for reminder_id, raw_time, recurring, interval, uid in rows:
                 if config.SHEETS_DURABLE_STORAGE and config.is_admin(uid):
                     continue
@@ -376,10 +422,10 @@ def get_due_reminders() -> list:
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("""
-        SELECT id, user_id, message, remind_at, repeat_interval_minutes, is_recurring, last_triggered_at
+        SELECT id, user_id, message, remind_at, repeat_interval_minutes, is_recurring, last_triggered_at, triggered
         FROM reminders
-        WHERE triggered = 0 AND remind_at <= ?
-    """, (now_iso,))
+        WHERE triggered IN (?, ?) AND remind_at <= ?
+    """, (PENDING, RETRY_DUE, now_iso))
     rows = c.fetchall()
     conn.close()
 
@@ -391,10 +437,66 @@ def get_due_reminders() -> list:
             "remind_at": r[3],
             "repeat_interval_minutes": r[4] or 0,
             "is_recurring": bool(r[5]),
-            "last_triggered_at": r[6]
+            "last_triggered_at": r[6],
+            "delivery_state": r[7]
         }
         for r in rows
     ]
+
+def _transition(rem, expected, new_state, *, next_due=None, delivered_at=None):
+    """Change only this due occurrence. A cancellation or newer slot wins."""
+    with closing(sqlite3.connect(DB_FILE)) as db, db:
+        result = db.execute("""
+            UPDATE reminders SET triggered=?, remind_at=COALESCE(?,remind_at),
+                                 last_triggered_at=COALESCE(?,last_triggered_at)
+            WHERE id=? AND user_id=? AND remind_at=? AND triggered=?
+        """, (new_state, next_due, delivered_at, rem["id"], rem["user_id"], rem["remind_at"], expected))
+        return result.rowcount == 1
+
+
+def claim_delivery(rem):
+    """Persist the hold before Telegram can receive the message."""
+    import backup_service
+    previous = rem["delivery_state"]
+    if previous not in (PENDING, RETRY_DUE) or not _transition(rem, previous, UNCERTAIN):
+        return False
+    # In Sheets mode guests recover only from their own local SQLite database.
+    # Their records must not be included in the owner's workbook.
+    if not config.SHEETS_DURABLE_STORAGE or config.is_admin(rem["user_id"]):
+        try:
+            saved = backup_service.backup_all_databases()
+            if saved["status"] != "success":
+                raise RuntimeError("Reminder claim backup pending")
+        except Exception:
+            # No send has started. If a cloud response was lost, a subsequent
+            # claim must verify the remote hold again before sending.
+            _transition(rem, UNCERTAIN, previous)
+            raise
+    with closing(sqlite3.connect(DB_FILE)) as db:
+        return db.execute("SELECT 1 FROM reminders WHERE id=? AND user_id=? AND remind_at=? AND triggered=?",
+                          (rem["id"], rem["user_id"], rem["remind_at"], UNCERTAIN)).fetchone() is not None
+
+
+def finish_delivery(rem, *, delivered=False, retry_after=None):
+    """Settle an acknowledged send or explicit rejection. Unknown outcomes stay held."""
+    import backup_service
+    now = datetime.now(config.get_tz())
+    next_due = None
+    if delivered:
+        state = CLOSED
+        if rem["is_recurring"] and rem["repeat_interval_minutes"] > 0:
+            state = PENDING
+            next_due = now + timedelta(minutes=rem["repeat_interval_minutes"])
+    elif retry_after is not None and rem["delivery_state"] == PENDING:
+        state = RETRY_DUE
+        delay = retry_after if isinstance(retry_after, timedelta) else timedelta(seconds=retry_after)
+        next_due = now + max(delay, timedelta(seconds=15))
+    else:
+        state = REJECTED
+    if _transition(rem, UNCERTAIN, state, next_due=next_due.isoformat() if next_due else None,
+                   delivered_at=now.isoformat() if delivered else None):
+        backup_service.backup_all_databases()
+
 
 def reschedule_recurring_reminder(reminder_id: int, interval_minutes: int) -> str:
     """
@@ -459,14 +561,14 @@ def stop_recurring_reminders(keyword: str = "", user_id: int = None) -> dict:
         c.execute("""
             UPDATE reminders
             SET triggered = 1
-            WHERE user_id = ? AND triggered = 0 AND is_recurring = 1 AND LOWER(message) LIKE ?
-        """, (user_id, search_kw))
+            WHERE user_id = ? AND triggered IN (?, ?, ?, ?) AND is_recurring = 1 AND LOWER(message) LIKE ?
+        """, (user_id, PENDING, RETRY_DUE, UNCERTAIN, REJECTED, search_kw))
     else:
         c.execute("""
             UPDATE reminders
             SET triggered = 1
-            WHERE user_id = ? AND triggered = 0 AND is_recurring = 1
-        """, (user_id,))
+            WHERE user_id = ? AND triggered IN (?, ?, ?, ?) AND is_recurring = 1
+        """, (user_id, PENDING, RETRY_DUE, UNCERTAIN, REJECTED))
 
     rows_affected = c.rowcount
     conn.commit()
@@ -526,9 +628,9 @@ def list_active_reminders(user_id: int = None) -> list:
     c.execute("""
         SELECT id, message, remind_at, repeat_interval_minutes, is_recurring
         FROM reminders
-        WHERE user_id = ? AND triggered = 0
+        WHERE user_id = ? AND triggered IN (?, ?)
         ORDER BY remind_at ASC
-    """, (user_id,))
+    """, (user_id, PENDING, RETRY_DUE))
     rows = c.fetchall()
     conn.close()
 
@@ -559,10 +661,10 @@ def get_reminder_history(limit: int = 20) -> list:
     uid = config.resolve_user_id()
     conn = sqlite3.connect(DB_FILE)
     try:
-        rows = conn.execute("SELECT id,message,remind_at,triggered,last_triggered_at FROM reminders WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, max(1, min(int(limit), 100)))).fetchall()
+        rows = conn.execute("SELECT id,message,remind_at,triggered,last_triggered_at,is_recurring FROM reminders WHERE user_id=? ORDER BY id DESC LIMIT ?", (uid, max(1, min(int(limit), 100)))).fetchall()
         return [{"id": r[0], "message": r[1], "remind_at": r[2],
-                 "state": "delivered" if r[3] and r[4] else "closed without a delivery record" if r[3] else "pending",
-                 "last_delivered_at": r[4]} for r in rows]
+                 "state": delivery_description(r[3], r[4], r[5]),
+                 "last_delivered_at": r[4], "needs_review": r[3] in (UNCERTAIN, REJECTED)} for r in rows]
     finally:
         conn.close()
 
@@ -577,4 +679,6 @@ def describe_reminder_history() -> str:
         if due.tzinfo is None:
             due = config.get_tz().localize(due)
         lines.append(f"• #{row['id']} {row['message']} — {due.astimezone(config.get_tz()).strftime('%d %b %Y, %I:%M %p')}: {row['state']}")
+    if any(row["needs_review"] for row in rows):
+        lines.append("Check your Telegram chat before setting a replacement reminder. A paused recurring reminder will not send its next occurrence.")
     return "\n".join(lines)

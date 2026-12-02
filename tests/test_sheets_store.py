@@ -173,6 +173,50 @@ class DurableStoreTests(IsolatedTest):
         self.assertEqual(self.api.rows("_store_notes")[1][4], "null")
         self.assertTrue(store.health_status()["ready"])
 
+    def test_restart_after_telegram_accepts_preserves_uncertain_delivery(self):
+        service = SERVICES["reminders"]
+        self.seed_remote(sample_tables())
+        store.restore_on_startup()
+        self.freeze_reminders(11)
+        service.create_reminder("Synthetic due reminder", delay_minutes=1)
+        self.freeze_reminders(11, 2)
+        async def accept_then_crash(**kwargs):
+            raise asyncio.CancelledError()
+        send = AsyncMock(side_effect=accept_then_crash)
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=send))
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(bot.check_reminders_job(ctx))
+        store.restore_on_startup()
+        service.reconcile_overdue_at_startup()
+        send.side_effect = None
+        asyncio.run(bot.check_reminders_job(ctx))
+        send.assert_awaited_once()
+        self.assertIn("uncertain", service.get_reminder_history()[0]["state"])
+
+    def test_unconfirmed_cloud_claim_prevents_send_and_can_recover(self):
+        service = SERVICES["reminders"]
+        self.seed_remote(sample_tables())
+        store.restore_on_startup()
+        self.freeze_reminders(11)
+        service.create_reminder("Claim must be durable", delay_minutes=1)
+        self.freeze_reminders(11, 2)
+        self.api.timeout_after_commit = True
+        send = AsyncMock()
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=send))
+        asyncio.run(bot.check_reminders_job(ctx))
+        send.assert_not_awaited()
+        asyncio.run(bot.check_reminders_job(ctx))
+        send.assert_awaited_once()
+        self.assertEqual(service.get_reminder_history()[0]["state"], "delivered")
+
+    def test_dashboard_distinguishes_paused_delivery_from_success(self):
+        tables = sample_tables()
+        tables["reminders"][0]["triggered"] = 2
+        rows = store.visible_tables(tables)["Reminders"]
+        display = dict(zip(rows[0], rows[1]))
+        self.assertEqual(display["Finished"], 0)
+        self.assertIn("uncertain", display["Delivery state"])
+
     def test_empty_remote_tables_replace_stale_cache_without_resurrection(self):
         stale = sample_tables()
         self.seed_remote(stale)

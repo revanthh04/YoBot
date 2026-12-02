@@ -1,6 +1,8 @@
 import sqlite3
 import os
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from contextlib import closing
 import config
 
 DB_FILE = os.path.join(config.DATA_DIR, "books.db")
@@ -68,31 +70,35 @@ def add_book(title: str, author: str = "", status: str = "Reading", notes: str =
 def update_book_progress(title: str, current_page: int, notes: str = "", status: str = "", user_id: int = None) -> dict:
     user_id = config.resolve_user_id(user_id)
     try:
-        current_page = int(float(current_page))
-    except Exception:
-        current_page = 0
-        
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT id, title, total_pages, notes FROM books WHERE user_id = ? AND LOWER(title) LIKE ? LIMIT 1", (user_id, f"%{title.strip().lower()}%"))
-    row = c.fetchone()
-    
-    if not row:
-        conn.close()
-        return {"error": f"Book '{title}' not found in your library."}
-        
-    b_id, b_title, b_tot, existing_notes = row
-    new_notes = (existing_notes + "\n" + notes).strip() if notes else existing_notes
-    new_status = status.strip().title() if status else ("Completed" if b_tot > 0 and current_page >= b_tot else "Reading")
-    
-    c.execute("""
-        UPDATE books
-        SET current_page = ?, notes = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (current_page, new_notes, new_status, b_id))
-    conn.commit()
-    conn.close()
-    
+        page = Decimal(str(current_page))
+    except InvalidOperation:
+        page = None
+    if page is None or not page.is_finite() or not 0 <= page <= 2**63 - 1 or page != page.to_integral_value():
+        return {"error": "Please give a nonnegative whole page number."}
+    current_page = int(page)
+    title = title.strip()
+    if not title:
+        return {"error": "Which book should I update?"}
+
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        matches = conn.execute("""
+            SELECT id, title, total_pages, notes, LOWER(title) = LOWER(?) AS exact
+            FROM books WHERE user_id = ? AND INSTR(LOWER(title), LOWER(?)) > 0
+            ORDER BY exact DESC, id LIMIT 2
+        """, (title, user_id, title)).fetchall()
+        if not matches:
+            return {"error": f"Book '{title}' not found in your library."}
+        if len(matches) > 1 and matches[0][4] == matches[1][4]:
+            return {"error": "More than one book matches. Please give a unique title."}
+        b_id, b_title, b_tot, existing_notes, _ = matches[0]
+        new_notes = ((existing_notes or "") + "\n" + notes).strip() if notes else existing_notes
+        new_status = status.strip().title() if status else ("Completed" if b_tot > 0 and current_page >= b_tot else "Reading")
+        conn.execute("""
+            UPDATE books SET current_page = ?, notes = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND user_id = ?
+        """, (current_page, new_notes, new_status, b_id, user_id))
+
     try:
         import backup_service
         backup_service.backup_all_databases()
