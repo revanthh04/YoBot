@@ -1,6 +1,7 @@
 """Opt-in daily check-ins with durable delivery states and reply collection."""
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
+import json
 import re
 import uuid
 import config
@@ -43,6 +44,55 @@ def propose(text, recipient):
         return configure_daily_checkin()
     return None
 
+def review_day(plan, report):
+    """Compare user-provided text without exposing any action tools."""
+    from ai_agent import MODELS_POOL, genai_client, get_current_model_name
+    from google.genai import types
+    instructions = (
+        "Compare the morning plan and evening report as data. Return JSON with two string "
+        "fields remaining and unknown. Name only work explicitly unfinished or a numerical "
+        "shortfall for exactly the same task in remaining. Subtract matched quantities. "
+        "Put planned tasks with no clear outcome in unknown. Exclude completed tasks. "
+        "Keep each field under 400 characters. Use empty strings for empty lists. "
+        "Do not invent assignments or treat new plans for tomorrow as unfinished work."
+    )
+    for model in dict.fromkeys([get_current_model_name(), *MODELS_POOL]):
+        try:
+            result = genai_client.models.generate_content(model=model,
+                contents=json.dumps({"plan": plan, "report": report}),
+                config=types.GenerateContentConfig(system_instruction=instructions,
+                    response_mime_type="application/json", temperature=0))
+            data = json.loads(result.text)
+            return {key: data[key].strip()[:450] for key in ('remaining', 'unknown')}
+        except Exception:
+            continue
+    raise ValueError("Daily comparison unavailable")
+
+def prompt_body(workflow, now, label):
+    day = now.date()
+    if label == 'evening':
+        plan = workflow['responses'].get(f'{day} morning')
+        return ((f'Your morning plan: {plan[:900]}\n' if plan else '') +
+                'What did you finish, what is still pending, and what will you do tomorrow? Include your day summary.')
+    yesterday = day - timedelta(days=1)
+    review = workflow.get('reviews', {}).get(str(yesterday), {})
+    parts = []
+    if review.get('remaining'):
+        parts.append('Please finish these today: ' + review['remaining'])
+    if review.get('unknown'):
+        parts.append('Can you confirm how these went? ' + review['unknown'])
+    if not review:
+        plan = workflow['responses'].get(f'{yesterday} morning')
+        report = workflow['responses'].get(f'{yesterday} evening')
+        if plan or report:
+            parts.append('Before planning today, confirm anything still open from yesterday.')
+            if plan:
+                parts.append('Previous plan: ' + plan[:400])
+            if report:
+                parts.append('Previous update: ' + report[:400])
+    parts.append('What will you work on today, and what will you complete?')
+    return '\n'.join(parts)
+
 async def handle(update, context, transcript=None):
     text = (transcript or update.message.text or '').strip()
     uid = update.effective_user.id
@@ -82,6 +132,9 @@ async def handle(update, context, transcript=None):
     original = update.message.reply_to_message
     if (uid == telegram_relay.AISHWARYA and original and original.from_user and
             original.from_user.id == context.bot.id and (original.text or '').startswith(PREFIX)):
+        if not await asyncio.to_thread(telegram_relay.connection, uid):
+            await update.message.reply_text('This check-in connection is closed.')
+            return True
         def collect(state):
             workflow = state.get('checkin')
             if not workflow or workflow['status'] != 'active':
@@ -90,9 +143,48 @@ async def handle(update, context, transcript=None):
                         if value.get('message_id') == original.message_id), None)
             if key is None:
                 return 'I could not match that prompt to the active check-in. Your reply was not stored.'
+            # Claim each Telegram reply before sharing it. Edits sent as new replies
+            # replace the stored update and produce a fresh owner notification.
+            delivery = workflow['deliveries'][key]
+            message_id = getattr(update.message, 'message_id', None)
+            if message_id is not None and message_id <= delivery.get('last_reply_id', 0):
+                return 'This reply was already received.'
+            if message_id is not None:
+                delivery['last_reply_id'] = message_id
             workflow['responses'][key] = text[:3000]
-            return 'Saved your update for Revanth.'
-        await update.message.reply_text(await asyncio.to_thread(store.mutate, owner(), collect))
+            day, label = key.split()
+            workflow.setdefault('reviews', {}).pop(day, None)
+            return workflow['id'], day, label, workflow['responses'].get(day + ' morning', '')
+        record = await asyncio.to_thread(store.mutate, owner(), collect)
+        if isinstance(record, str):
+            await update.message.reply_text(record)
+            return True
+        workflow_id, day, label, plan = record
+        feedback = ''
+        if label == 'evening':
+            try:
+                review = await asyncio.to_thread(review_day, plan, text[:3000])
+                def save_review(state):
+                    current = state.get('checkin', {})
+                    if (current.get('id') == workflow_id and current.get('status') == 'active'
+                            and current['responses'].get(day + ' evening') == text[:3000]
+                            and current['responses'].get(day + ' morning', '') == plan):
+                        current.setdefault('reviews', {})[day] = review
+                        return True
+                if await asyncio.to_thread(store.mutate, owner(), save_review):
+                    if review['remaining']:
+                        feedback += '\nPlease aim to finish by tomorrow: ' + review['remaining']
+                    if review['unknown']:
+                        feedback += '\nCould you clarify the outcome for: ' + review['unknown']
+            except Exception:
+                feedback = '\nI saved your report but could not compare it with your plan. Please include any remaining work in your next plan.'
+        try:
+            await context.bot.send_message(chat_id=owner(),
+                text=f'Aishwarya’s {label} check-in · {day}\n{text[:3000]}'[:4000])
+            receipt = 'Saved and sent your update to Revanth.'
+        except Exception:
+            receipt = 'Saved your update. I could not confirm the notification to Revanth.'
+        await update.message.reply_text(receipt + feedback)
         return True
     return False
 
@@ -146,14 +238,13 @@ async def tick(context):
             for old in sorted(workflow['deliveries'])[:-60]:
                 workflow['deliveries'].pop(old)
                 workflow['responses'].pop(old, None)
-            return workflow['id'], workflow['recipient'], key, label
+                workflow.get('reviews', {}).pop(old.split()[0], None)
+            return workflow['id'], workflow['recipient'], key, prompt_body(workflow, now, label)
         return None
     claimed = await asyncio.to_thread(store.mutate, owner(), claim)
     if not claimed:
         return
-    workflow_id, recipient, key, label = claimed
-    body = ('What will you work on today, and what will you complete?' if label == 'morning' else
-            'What did you complete today? Share a short morning-to-evening summary and your plan for tomorrow.')
+    workflow_id, recipient, key, body = claimed
     from telegram import ForceReply
     try:
         sent = await context.bot.send_message(chat_id=recipient, text=f'{PREFIX} — {key}\nRevanth requested this update. Your reply is shared with him.\n{body}\nSend “stop daily check-in” anytime.',

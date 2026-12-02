@@ -146,6 +146,35 @@ class ReliabilityTests(unittest.TestCase):
         asyncio.run(self.checkin_service.handle(self.update(2, 'Solve ten Java problems', original), ctx))
         self.assertEqual(self.store.get(1, 'checkin')['responses']['2026-11-30 morning'], 'Solve ten Java problems')
 
+    def test_mentor_shares_plan_once_and_carries_partial_work(self):
+        self.activate()
+        day = '2026-11-30'
+        self.store.mutate(1, lambda s: s['checkin']['deliveries'].update({
+            day+' morning': {'message_id': 55}, day+' evening': {'message_id': 56}}))
+        send = AsyncMock()
+        ctx = SimpleNamespace(bot=SimpleNamespace(id=9, send_message=send))
+        def reply(prompt_id, msg_id, text):
+            prompt = SimpleNamespace(from_user=SimpleNamespace(id=9), message_id=prompt_id,
+                                     text='YoBot daily check-in')
+            update = self.update(2, text, prompt)
+            update.message.message_id = msg_id
+            asyncio.run(self.checkin_service.handle(update, ctx))
+            return update.message.reply_text.await_args.args[0]
+        plan = 'Solve five SQL problems and record a video'
+        reply(55, 70, plan)
+        reply(55, 70, plan)
+        send.assert_awaited_once()
+        self.assertIn(plan, send.await_args.kwargs['text'])
+        self.assertEqual(send.await_args.kwargs['chat_id'], 1)
+        review = {'remaining': '2 SQL problems', 'unknown': 'video'}
+        with patch.object(self.checkin_service, 'review_day', return_value=review) as compare:
+            result = reply(56, 80, 'Solved three SQL problems')
+            compare.assert_called_once_with(plan, 'Solved three SQL problems')
+        self.assertIn('by tomorrow: 2 SQL problems', result)
+        morning = self.checkin_service.prompt_body(self.store.get(1, 'checkin'), datetime(2026,12,1), 'morning')
+        self.assertIn('finish these today: 2 SQL problems', morning)
+        self.assertIn('confirm how these went? video', morning)
+
     def test_stopped_or_disconnected_workflow_sends_nothing(self):
         self.activate()
         ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
