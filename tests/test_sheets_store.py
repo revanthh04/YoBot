@@ -294,7 +294,7 @@ class DurableStoreTests(IsolatedTest):
         store.mark_pending()
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=config.ADMIN_USER_ID, first_name="Admin"),
-            effective_chat=SimpleNamespace(id=config.ADMIN_USER_ID, type="private"),
+            effective_chat=SimpleNamespace(id=config.ADMIN_USER_ID, type="private"), update_id=9002,
             message=SimpleNamespace(voice=SimpleNamespace(file_id="voice"), audio=None, reply_to_message=None,
                                     reply_text=AsyncMock(), reply_voice=AsyncMock()))
         context = SimpleNamespace(bot=SimpleNamespace(

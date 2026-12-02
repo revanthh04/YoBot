@@ -31,10 +31,8 @@ def propose(text, recipient):
 async def handle(update, context, transcript=None):
     text = (transcript or update.message.text or '').strip()
     uid = update.effective_user.id
-    if update.effective_chat.type != 'private':
-        return False
     import telegram_relay
-    if uid not in (owner(), telegram_relay.AISHWARYA):
+    if uid not in (owner(), telegram_relay.AISHWARYA) or update.effective_chat.type != 'private':
         return False
     choice = text.lower().rstrip('.!')
     if uid == owner():

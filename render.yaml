@@ -19,6 +19,8 @@ services:
         value: "true"
       - key: GOOGLE_TOKEN_JSON
         sync: false
+      - key: GOOGLE_SPREADSHEET_ID
+        sync: false
       - key: USER_TIMEZONE
         value: Asia/Kolkata
       - key: OPENAI_API_KEY

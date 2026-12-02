@@ -284,7 +284,7 @@ class RoutingAndJobsTests(IsolatedTest):
 
     def test_voice_failure_keeps_generated_answer_without_repeating_action(self):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=OTHER, first_name="Guest"),
-                                 effective_chat=SimpleNamespace(id=OTHER),
+                                 effective_chat=SimpleNamespace(id=OTHER, type="private"), update_id=9001,
                                  message=SimpleNamespace(voice=SimpleNamespace(file_id="voice"), audio=None,
                                                          reply_voice=AsyncMock(), reply_text=AsyncMock()))
         ctx = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock(),
@@ -293,7 +293,7 @@ class RoutingAndJobsTests(IsolatedTest):
              patch.object(ai_agent, "query_agent", return_value="Saved your note") as query, \
              patch.object(bot.voice_service, "text_to_speech", new=AsyncMock(side_effect=RuntimeError("offline"))):
             asyncio.run(bot.handle_voice(update, ctx))
-        query.assert_called_once_with("Remember this")
+        query.assert_called_once_with("Remember this", request_id="9001")
         update.message.reply_text.assert_any_await("Saved your note")
 
     def test_code_formatting_does_not_leak_internal_placeholders(self):
@@ -335,14 +335,15 @@ class RoutingAndJobsTests(IsolatedTest):
 
     def test_voice_transcript_reaches_tool_router(self):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=OTHER, first_name="Guest"),
-                                 effective_chat=SimpleNamespace(id=OTHER),
+                                 effective_chat=SimpleNamespace(id=OTHER, type="private"), update_id=9001,
                                  message=SimpleNamespace(voice=SimpleNamespace(file_id="voice"), audio=None,
                                                          reply_voice=AsyncMock(), reply_text=AsyncMock()))
         ctx = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock(),
                               get_file=AsyncMock(return_value=SimpleNamespace(download_to_memory=AsyncMock()))))
         audio = Path(SANDBOX.name) / "reply.ogg"
         audio.write_bytes(b"offline test")
-        def reply(transcript):
+        def reply(transcript, request_id=None):
+            self.assertEqual(request_id, "9001")
             self.assertEqual(config.get_current_user_id(), OTHER)
             return "Saved"
         with patch.object(ai_agent, "transcribe_audio", return_value="Remember this") as transcribe, \
@@ -350,7 +351,7 @@ class RoutingAndJobsTests(IsolatedTest):
              patch.object(bot.voice_service, "text_to_speech", new=AsyncMock(return_value=str(audio))):
             asyncio.run(bot.handle_voice(update, ctx))
             transcribe.assert_called_once()
-            query.assert_called_once_with("Remember this")
+            query.assert_called_once_with("Remember this", request_id="9001")
             update.message.reply_voice.assert_awaited_once()
 
     def test_evening_checkins_use_recipient_habits(self):

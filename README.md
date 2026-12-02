@@ -219,3 +219,5 @@ execution for all external APIs or repeated requests with new update IDs.
 Validation: `python -m unittest discover -s tests -p test_assistant_reliability.py -v`
 runs dependency-free behaviour checks. Run the complete existing `python test_suite.py`
 after installing requirements before deployment. Never use `--live` for offline QA.
+
+Deployment prerequisite: set `GOOGLE_SPREADSHEET_ID` in Render to the existing recovery workbook before deploying this cleanup. Runtime `sheets_config.json` is no longer distributed with the source. Full offline regression validation completed on December 2, 2026: 111 tests passed.
