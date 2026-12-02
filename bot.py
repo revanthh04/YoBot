@@ -893,6 +893,20 @@ async def scheduled_evening_habits(context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"Failed to send evening habit check-in: {e}")
 
 # Natural Language Text Handler
+async def interpret_chat(update, context, text):
+    # Slash commands and replies to explicit bot prompts already identify the workflow.
+    original = getattr(update.message, "reply_to_message", None)
+    if text.strip().startswith(("/", "\\")) or (
+        original and original.from_user and original.from_user.id == context.bot.id
+        and (original.text or "").startswith(("YoBot daily check-in", "Telegram message from "))
+    ):
+        return None
+    if text.strip().casefold().rstrip(".!") in {"daily check-in status", "stop daily check-in",
+            "accept daily check-in", "connect me to revanth", "disconnect from revanth", "telegram outbox"}:
+        return None
+    return await asyncio.to_thread(ai_agent.interpret_message, text)
+
+
 @restricted
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_msg = update.message.text
@@ -902,6 +916,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     import checkin_service
     import telegram_relay
     try:
+        answer = await interpret_chat(update, context, user_msg)
+        if answer:
+            await send_rich_reply(update, answer)
+            return
         if await checkin_service.handle(update, context):
             return
         if not checkin_service.is_workflow_request(user_msg) and await telegram_relay.handle(update, context):
@@ -974,12 +992,14 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         transcript = await asyncio.to_thread(ai_agent.transcribe_audio, audio_data)
         import checkin_service
-        if await checkin_service.handle(update, context, transcript):
-            return
-        import telegram_relay
-        if not checkin_service.is_workflow_request(transcript) and await telegram_relay.handle(update, context, transcript):
-            return
-        reply_text = await asyncio.to_thread(ai_agent.query_agent, transcript, request_id=str(update.update_id))
+        reply_text = await interpret_chat(update, context, transcript)
+        if reply_text is None:
+            if await checkin_service.handle(update, context, transcript):
+                return
+            import telegram_relay
+            if not checkin_service.is_workflow_request(transcript) and await telegram_relay.handle(update, context, transcript):
+                return
+            reply_text = await asyncio.to_thread(ai_agent.query_agent, transcript, request_id=str(update.update_id))
         warning = sheets_store.warning_text()
         if warning:
             if warning not in reply_text:

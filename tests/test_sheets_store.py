@@ -302,7 +302,8 @@ class DurableStoreTests(IsolatedTest):
         with patch.object(bot.ai_agent, "transcribe_audio", return_value="Add a task"), \
              patch.object(bot.ai_agent, "query_agent", return_value="Task added."), \
              patch.object(bot.voice_service, "text_to_speech", new=AsyncMock(side_effect=RuntimeError("Stop before file access"))) as speak:
-            asyncio.run(bot.handle_voice(update, context))
+            with patch.object(bot.ai_agent, "interpret_message", return_value=None):
+                asyncio.run(bot.handle_voice(update, context))
         self.assertIn("save is pending", speak.call_args.args[0])
         self.assertIn("save is pending", update.message.reply_text.call_args_list[0].args[0])
 

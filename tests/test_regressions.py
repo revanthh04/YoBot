@@ -282,6 +282,18 @@ class RoutingAndJobsTests(IsolatedTest):
         self.assertTrue(all(len(chunk) <= 4000 for chunk in chunks))
         update.message.reply_voice.assert_not_awaited()
 
+    def test_explanation_of_send_instruction_never_reaches_relay(self):
+        text = "What happens if I say tell Aishwarya hello?"
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=config.ADMIN_USER_ID, first_name="Owner"),
+                                 message=SimpleNamespace(text=text, reply_to_message=None))
+        model = SimpleNamespace(text='{"route":"answer","reply":"That command would send a message."}')
+        with patch.object(ai_agent.genai_client.models, "generate_content", return_value=model), patch.object(
+                bot, "send_rich_reply", new=AsyncMock()) as reply, patch(
+                "telegram_relay.handle", new=AsyncMock()) as relay:
+            asyncio.run(bot.handle_text(update, SimpleNamespace()))
+        relay.assert_not_awaited()
+        reply.assert_awaited_once_with(update, "That command would send a message.")
+
     def test_voice_failure_keeps_generated_answer_without_repeating_action(self):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=OTHER, first_name="Guest"),
                                  effective_chat=SimpleNamespace(id=OTHER, type="private"), update_id=9001,
@@ -292,7 +304,8 @@ class RoutingAndJobsTests(IsolatedTest):
         with patch.object(ai_agent, "transcribe_audio", return_value="Remember this"), \
              patch.object(ai_agent, "query_agent", return_value="Saved your note") as query, \
              patch.object(bot.voice_service, "text_to_speech", new=AsyncMock(side_effect=RuntimeError("offline"))):
-            asyncio.run(bot.handle_voice(update, ctx))
+            with patch.object(ai_agent, "interpret_message", return_value=None):
+                asyncio.run(bot.handle_voice(update, ctx))
         query.assert_called_once_with("Remember this", request_id="9001")
         update.message.reply_text.assert_any_await("Saved your note")
 
@@ -349,7 +362,8 @@ class RoutingAndJobsTests(IsolatedTest):
         with patch.object(ai_agent, "transcribe_audio", return_value="Remember this") as transcribe, \
              patch.object(ai_agent, "query_agent", side_effect=reply) as query, \
              patch.object(bot.voice_service, "text_to_speech", new=AsyncMock(return_value=str(audio))):
-            asyncio.run(bot.handle_voice(update, ctx))
+            with patch.object(ai_agent, "interpret_message", return_value=None):
+                asyncio.run(bot.handle_voice(update, ctx))
             transcribe.assert_called_once()
             query.assert_called_once_with("Remember this", request_id="9001")
             update.message.reply_voice.assert_awaited_once()

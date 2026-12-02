@@ -50,7 +50,7 @@ class ReliabilityTests(unittest.TestCase):
         self.assertTrue(asyncio.run(self.checkin_service.handle(update, None)))
         first = self.store.get(1, 'checkin')
         self.assertEqual((first['morning_time'], first['evening_time']), ('08:30', '22:30'))
-        self.assertEqual(first['status'], 'awaiting_consent')
+        self.assertEqual(first['status'], 'active')
         self.assertTrue(asyncio.run(self.checkin_service.handle(update, None)))
         self.assertEqual(first, self.store.get(1, 'checkin'))
 
@@ -119,15 +119,18 @@ class ReliabilityTests(unittest.TestCase):
         self.checkin_service.configure_daily_checkin()
         self.store.mutate(1, lambda s: s['checkin'].update(status='active', accepted='2026-11-29T00:00:00+00:00'))
 
-    def test_proposal_requires_recipient_consent(self):
-        self.checkin_service.propose('tell Aishwarya every morning 8:30 and night 10:30 collect results', 2)
-        self.assertEqual(self.store.get(1, 'checkin')['status'], 'awaiting_consent')
-        ctx = SimpleNamespace(bot=SimpleNamespace(id=9, send_message=AsyncMock()))
-        asyncio.run(self.checkin_service.handle(self.update(1, 'accept daily check-in'), ctx))
-        self.assertEqual(self.store.get(1, 'checkin')['status'], 'awaiting_consent')
-        asyncio.run(self.checkin_service.handle(self.update(2, 'accept daily check-in'), ctx))
+    def test_existing_proposal_runs_after_link_and_preserves_stop(self):
+        self.relay.connection = lambda uid: False
+        self.checkin_service.configure_daily_checkin()
+        self.assertEqual(self.store.get(1, 'checkin')['status'], 'awaiting_connection')
+        self.store.mutate(1, lambda s: s['checkin'].update(status='awaiting_consent'))
+        self.relay.connection = lambda uid: True
+        ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+        asyncio.run(self.checkin_service.tick(ctx))
         self.assertEqual(self.store.get(1, 'checkin')['status'], 'active')
-        ctx.bot.send_message.assert_not_awaited()
+        self.checkin_service.stop_daily_checkin()
+        asyncio.run(self.checkin_service.tick(ctx))
+        self.assertEqual(self.store.get(1, 'checkin')['status'], 'stopped')
 
     def test_one_scheduled_prompt_and_reply_collection(self):
         self.activate()

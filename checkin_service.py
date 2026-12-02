@@ -96,9 +96,27 @@ async def handle(update, context, transcript=None):
         return True
     return False
 
+def enable_linked_schedule(workflow):
+    """Reuse the recipient's existing connection for new and previously saved schedules."""
+    import telegram_relay
+    if workflow and workflow['status'] in ('awaiting_consent', 'awaiting_connection'):
+        if telegram_relay.connection(workflow['recipient']):
+            workflow.update(status='active', accepted=datetime.now(config.get_tz()).isoformat())
+            return True
+    return False
+
 async def tick(context):
     now = datetime.now(config.get_tz())
     workflow = await asyncio.to_thread(store.get, owner(), 'checkin')
+    if workflow and workflow['status'] in ('awaiting_consent', 'awaiting_connection'):
+        import telegram_relay
+        if not await asyncio.to_thread(telegram_relay.connection, workflow['recipient']):
+            return
+        def activate(state):
+            current = state.get('checkin')
+            enable_linked_schedule(current)
+            return current
+        workflow = await asyncio.to_thread(store.mutate, owner(), activate)
     if not workflow or workflow['status'] != 'active':
         return
     slots = [(label, *map(int, workflow.get(label + '_time', default).split(':')))
@@ -138,7 +156,7 @@ async def tick(context):
             'What did you complete today? Share a short morning-to-evening summary and your plan for tomorrow.')
     from telegram import ForceReply
     try:
-        sent = await context.bot.send_message(chat_id=recipient, text=f'{PREFIX} — {key}\n{body}',
+        sent = await context.bot.send_message(chat_id=recipient, text=f'{PREFIX} — {key}\nRevanth requested this update. Your reply is shared with him.\n{body}\nSend “stop daily check-in” anytime.',
             reply_markup=ForceReply(input_field_placeholder='Your daily update'))
     except Exception:
         status, message_id = 'delivery_uncertain', None
@@ -154,8 +172,7 @@ async def tick(context):
 def configure_daily_checkin(morning_time: str = '08:30', evening_time: str = '22:30') -> str:
     """Propose Aishwarya's daily plan/results check-in. Times are local HH:MM.
 
-    Does not send an invitation or activate the schedule. The recipient must
-    accept in her own Telegram chat. Responses are shared with the owner.
+    Runs when the recipient has connected to the owner. Responses are shared with the owner.
     """
     for value in (morning_time, evening_time):
         if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', value):
@@ -165,16 +182,15 @@ def configure_daily_checkin(morning_time: str = '08:30', evening_time: str = '22
     import telegram_relay
     def change(state):
         previous = state.get('checkin')
-        if previous and previous['status'] in ('active', 'awaiting_consent'):
+        if previous and previous['status'] in ('active', 'awaiting_consent', 'awaiting_connection'):
             return 'A daily check-in already exists. Stop it before proposing a different schedule.'
         state['checkin'] = {'id': uuid.uuid4().hex, 'recipient': telegram_relay.AISHWARYA,
-            'status': 'awaiting_consent', 'created': datetime.now(config.get_tz()).isoformat(),
+            'status': 'awaiting_connection', 'created': datetime.now(config.get_tz()).isoformat(),
             'morning_time': morning_time, 'evening_time': evening_time,
             'deliveries': {}, 'responses': {}}
-        return (f'Check-in saved for {morning_time} and {evening_time} ({config.USER_TIMEZONE}), '
-                'awaiting consent. Aishwarya must send “accept daily check-in” in her own chat. '
-                'The morning prompt asks today’s plan; the evening prompt asks results and tomorrow’s plan. '
-                'Replies are stored for your review. No invitation has been sent.')
+        active = enable_linked_schedule(state['checkin'])
+        status = 'Active.' if active else 'Waiting for Aishwarya to connect to Revanth in YoBot.'
+        return f'Check-in saved for {morning_time} and {evening_time} ({config.USER_TIMEZONE}). {status}'
     return store.mutate(owner(), change)
 
 @config.require_admin
