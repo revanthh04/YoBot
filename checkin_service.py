@@ -20,6 +20,21 @@ def propose(text, recipient):
     if not is_workflow_request(text):
         return None
     lower = text.lower()
+    # Explicit AM/PM schedules do not need a model call. Require a setup
+    # instruction so a question about an existing schedule cannot create one.
+    if re.match(r"(?:please\s+)?(?:set up|setup|create|configure|schedule)\b", lower):
+        matches = re.findall(r"(?<![\d:])(\d{1,2}):(\d{2})\s*([ap])\.?m\.?\b", lower)
+        if len(matches) == 2:
+            zones = re.findall(r"\b[A-Za-z_]+/[A-Za-z_]+\b", text)
+            if zones and any(zone != config.USER_TIMEZONE for zone in zones):
+                return f'Check-ins currently use {config.USER_TIMEZONE}. Nothing was changed.'
+            values = []
+            for hour, minute, period in matches:
+                hour, minute = int(hour), int(minute)
+                if not 1 <= hour <= 12 or not 0 <= minute <= 59:
+                    return 'Please provide valid AM/PM times. Nothing was changed.'
+                values.append(f'{hour % 12 + (12 if period == "p" else 0):02d}:{minute:02d}')
+            return configure_daily_checkin(*values)
     # Fast path for the user's original example; other schedules reach the AI tool.
     times = re.findall(r"(?<!\d)(\d{1,2}:\d{2})(?!\d)", lower)
     if (times == ['8:30', '10:30'] and 'morning' in lower and

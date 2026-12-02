@@ -40,6 +40,28 @@ class ReliabilityTests(unittest.TestCase):
             setattr(self, name, module)
         self.store = self.assistant_state
 
+    def test_exact_setup_message_and_repeat_preserve_one_proposal(self):
+        text = ("Set up daily check-ins for Aishwarya: ask for her day’s plan at 8:30 AM "
+                "and collect her completed work, day summary, and tomorrow’s plan at "
+                "10:30 PM, every day in Asia/Kolkata.")
+        update = SimpleNamespace(message=SimpleNamespace(text=text, reply_text=AsyncMock()),
+                                 effective_user=SimpleNamespace(id=1),
+                                 effective_chat=SimpleNamespace(type='private'))
+        self.assertTrue(asyncio.run(self.checkin_service.handle(update, None)))
+        first = self.store.get(1, 'checkin')
+        self.assertEqual((first['morning_time'], first['evening_time']), ('08:30', '22:30'))
+        self.assertEqual(first['status'], 'awaiting_consent')
+        self.assertTrue(asyncio.run(self.checkin_service.handle(update, None)))
+        self.assertEqual(first, self.store.get(1, 'checkin'))
+
+    def test_explicit_setup_rejects_invalid_times_and_other_timezone(self):
+        for text in ('Set up Aishwarya daily check-ins at 13:30 AM and 10:30 PM',
+                     'Set up Aishwarya daily check-ins at 8:30 AM and 10:30 PM in America/New_York'):
+            self.assertIn('Nothing was changed', self.checkin_service.propose(text, 2))
+            self.assertIsNone(self.store.get(1, 'checkin'))
+        self.assertIsNone(self.checkin_service.propose(
+            'Are Aishwarya daily check-ins at 8:30 AM and 10:30 PM?', 2))
+
     def test_state_survives_reload_and_keeps_users_separate(self):
         self.store.remember(1, 'Tuesday', 'What time?')
         self.store.remember(2, 'Private guest text', 'Guest reply')

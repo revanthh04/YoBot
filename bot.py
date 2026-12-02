@@ -48,6 +48,9 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+# HTTP client request logs include Telegram bot credentials in URL paths.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 logger = logging.getLogger("YoBot")
 
 # Markdown to Telegram HTML Converter for Beautiful Rich Text
