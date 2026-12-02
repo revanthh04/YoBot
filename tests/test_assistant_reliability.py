@@ -187,12 +187,80 @@ class ReliabilityTests(unittest.TestCase):
             asyncio.run(self.checkin_service.tick(ctx))
         ctx.bot.send_message.assert_not_awaited()
 
+    def test_replacing_stopped_schedule_preserves_reports_but_closes_old_prompts(self):
+        self.activate()
+        key = '2026-11-30 morning'
+        def seed(state):
+            workflow = state['checkin']
+            workflow['deliveries'][key] = {'status': 'sent', 'message_id': 77}
+            workflow['responses'][key] = 'Original plan'
+        self.store.mutate(1, seed)
+        self.checkin_service.stop_daily_checkin()
+        self.checkin_service.configure_daily_checkin('09:00', '22:00')
+        self.assertEqual(self.store.get(1, 'checkin')['responses'].get(key), 'Original plan')
+        ctx = SimpleNamespace(bot=SimpleNamespace(id=9, send_message=AsyncMock()))
+        original = SimpleNamespace(from_user=SimpleNamespace(id=9), message_id=77, text='YoBot daily check-in')
+        update = self.update(2, 'Late reply', original)
+        self.assertTrue(asyncio.run(self.checkin_service.handle(update, ctx)))
+        ctx.bot.send_message.assert_not_awaited()
+        self.assertEqual(self.store.get(1, 'checkin')['responses'][key], 'Original plan')
+
     def test_old_prompt_cannot_be_attached_to_new_workflow(self):
         self.activate()
         original = SimpleNamespace(from_user=SimpleNamespace(id=9), message_id=99, text='YoBot daily check-in — old')
         update = self.update(2, 'old reply', original)
         asyncio.run(self.checkin_service.handle(update, SimpleNamespace(bot=SimpleNamespace(id=9))))
         self.assertEqual(self.store.get(1, 'checkin')['responses'], {})
+
+    def test_status_reads_saved_updates_without_a_write_and_fits_telegram(self):
+        self.activate()
+        day = '2026-11-30'
+        def populate(state):
+            workflow = state['checkin']
+            for label in ('morning', 'evening'):
+                key = day + ' ' + label
+                workflow['deliveries'][key] = {'status': 'sent'}
+                workflow['responses'][key] = '📚' * 3000
+        self.store.mutate(1, populate)
+        update = self.update(1, 'daily check-in status')
+        with patch.object(self.store, 'mutate', wraps=self.store.mutate) as write:
+            self.assertTrue(asyncio.run(self.checkin_service.handle(update, None)))
+            write.assert_not_called()
+        result = update.message.reply_text.await_args.args[0]
+        self.assertIn('2026-11-30 evening', result)
+        self.assertIn('📚', result)
+        self.assertLessEqual(len(result.encode('utf-16-le')) // 2, 4096)
+
+    def test_weekly_summary_counts_reports_and_excludes_older_records(self):
+        self.activate()
+        self.store.mutate(1, lambda state: state['checkin']['responses'].update({
+            '2026-11-24 morning': 'Old private plan',
+            '2026-11-25 morning': 'Practice SQL',
+            '2026-12-01 evening': 'Completed SQL practice',
+        }))
+        with patch.object(self.checkin_service, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 1, 23, tzinfo=timezone.utc)
+            for uid in (1, 2):
+                update = self.update(uid, 'weekly check-in summary')
+                self.assertTrue(asyncio.run(self.checkin_service.handle(update, None)))
+                result = update.message.reply_text.await_args.args[0]
+                self.assertIn('1 morning plan', result)
+                self.assertIn('1 evening update', result)
+                self.assertIn('Completed SQL practice', result)
+                self.assertNotIn('Old private plan', result)
+            self.assertFalse(asyncio.run(self.checkin_service.handle(self.update(3, 'weekly check-in summary'), None)))
+
+    def test_idle_tick_does_not_query_relay_connection(self):
+        self.activate()
+        with patch.object(self.checkin_service, 'datetime', wraps=datetime) as clock, patch.object(self.relay, 'connection') as linked:
+            clock.now.return_value = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+            asyncio.run(self.checkin_service.tick(None))
+            linked.assert_not_called()
+
+    def test_question_about_morning_and_evening_never_creates_schedule(self):
+        result = self.checkin_service.propose("Does Aishwarya have daily check-ins at 8:30 in the morning and 10:30 at night?", 2)
+        self.assertIsNone(result)
+        self.assertIsNone(self.store.get(1, 'checkin'))
 
     def test_cloud_write_failure_does_not_fall_back_to_local_success(self):
         self.config.SHEETS_DURABLE_STORAGE = True

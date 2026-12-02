@@ -1,4 +1,5 @@
 import sqlite3
+import math
 import os
 from datetime import datetime, date, timedelta
 import re
@@ -80,8 +81,10 @@ def log_expense(amount: float, category: str = "General", description: str = "",
     clean_date = normalize_expense_date(expense_date)
     try:
         amount_num = float(amount)
-    except Exception:
-        amount_num = 0.0
+    except (TypeError, ValueError, OverflowError):
+        amount_num = None
+    if isinstance(amount, bool) or amount_num is None or not math.isfinite(amount_num):
+        return {"error": "Please provide a valid numeric expense amount. No expense was saved."}
 
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()

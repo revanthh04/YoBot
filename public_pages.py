@@ -8,7 +8,7 @@ only for the account that grants it. Availability and account connection depend
 on the hosting service and Google authorization."""
 
 PRIVACY = """YoBot privacy information
-Updated: 6 November 2026
+Updated: 2 December 2026
 
 What the assistant processes
 YoBot processes Telegram user IDs, messages, voice transcripts, images and the
@@ -36,6 +36,10 @@ and its storage. Connections do not grant other Telegram users access to the
 owner's Gmail or workstation controls.
 
 Your choices
+In your private chat, /forgetchat explains how to clear recent AI conversation
+history and cached answers from YoBot. Saved notes, tasks, drafts, check-in
+records and messages in Telegram are separate. Shared check-in prompts identify
+the person who receives your reply. You can stop them with “stop daily check-in”.
 You can stop using the bot and revoke its Google authorization in Google Account
 security settings at any time. Where personal Google connections are configured,
 /disconnectgoogle removes the bot's stored personal credentials and attempts to

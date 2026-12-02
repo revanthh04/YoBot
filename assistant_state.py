@@ -90,9 +90,11 @@ def get(owner, key, default=None):
 def set_value(owner, key, value):
     return mutate(owner, lambda state: state.__setitem__(key, value))
 
+def append_turn(state, user_text, reply):
+    turns = state.setdefault('conversation', [])
+    turns.extend([{'role': 'user', 'text': user_text[:6000]}, {'role': 'model', 'text': reply[:6000]}])
+    state['conversation'] = turns[-20:]
+
+
 def remember(owner, user_text, reply):
-    def change(state):
-        turns = state.setdefault('conversation', [])
-        turns.extend([{'role': 'user', 'text': user_text[:6000]}, {'role': 'model', 'text': reply[:6000]}])
-        state['conversation'] = turns[-20:]
-    mutate(owner, change)
+    mutate(owner, lambda state: append_turn(state, user_text, reply))

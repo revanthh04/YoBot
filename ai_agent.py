@@ -2,8 +2,11 @@ import os
 import re
 import logging
 import json
+import math
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from time import monotonic
 from google import genai
 from google.genai import types
 import openai
@@ -35,13 +38,13 @@ genai_client = genai.Client(api_key=config.GEMINI_API_KEY, http_options=types.Ht
 
 # Initialize OpenAI client if API key is provided
 openai_client = None
-_openai_quota_exhausted = False
+_openai_retry_at = 0.0
 if config.OPENAI_API_KEY:
     try:
-        openai_client = openai.OpenAI(api_key=config.OPENAI_API_KEY)
+        openai_client = openai.OpenAI(api_key=config.OPENAI_API_KEY, max_retries=0)
         logger.info("OpenAI client initialized for dual-brain architecture.")
     except Exception as e:
-        logger.warning(f"Could not initialize OpenAI client: {e}")
+        logger.warning("Could not initialize OpenAI client (%s)", type(e).__name__)
 
 # Pool of high-speed modern models with active quota
 MODELS_POOL = [
@@ -223,14 +226,30 @@ def get_or_create_chat_session(user_id: int):
 
     return chat_sessions[user_id]
 
-def query_openai(prompt: str) -> str:
-    """
-    Attempts to query OpenAI ChatGPT. If API key is available and has active quota,
-    returns the ChatGPT response. If quota is exhausted or an error occurs,
-    gracefully returns None to allow seamless fallback to Gemini.
-    """
-    global _openai_quota_exhausted
-    if not openai_client or _openai_quota_exhausted:
+def _retry_delay(headers, default):
+    for key, divisor in (("retry-after-ms", 1000), ("retry-after", 1)):
+        value = headers.get(key)
+        if value is None:
+            continue
+        try:
+            seconds = float(value) / divisor
+        except ValueError:
+            if key != "retry-after":
+                continue
+            try:
+                retry_at = parsedate_to_datetime(value)
+                seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    return default
+
+
+def query_openai(prompt: str) -> str | None:
+    """Try the configured conversation model once, falling back during a cooldown."""
+    global _openai_retry_at
+    if not openai_client or monotonic() < _openai_retry_at:
         return None
     try:
         sys_prompt = get_dynamic_system_prompt()
@@ -247,13 +266,16 @@ def query_openai(prompt: str) -> str:
         if completion and completion.choices and completion.choices[0].message:
             return clean_yobot_text(completion.choices[0].message.content or "")
         return None
-    except Exception as e:
-        err_msg = str(e).lower()
-        if "quota" in err_msg or "429" in err_msg or "credit_balance_exhausted" in err_msg or "insufficient_quota" in err_msg:
-            _openai_quota_exhausted = True
-            logger.info("OpenAI quota exhausted ($0 balance). Auto-routing to lightning-fast Gemini pool.")
-        else:
-            logger.warning(f"OpenAI error: {e}. Falling back to Gemini pool.")
+    except openai.RateLimitError as exc:
+        quota_codes = ("insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached")
+        quota = exc.code in quota_codes or exc.type in quota_codes
+        delay = _retry_delay(exc.response.headers, default=900 if quota else 30)
+        _openai_retry_at = monotonic() + delay
+        logger.info("OpenAI %s. Using fallback for %.1f seconds.",
+                    "quota limit" if quota else "rate limit", delay)
+        return None
+    except Exception as exc:
+        logger.warning("OpenAI request failed (%s). Using fallback.", type(exc).__name__)
         return None
 
 def query_gemini_agent(prompt: str) -> str:
@@ -382,13 +404,60 @@ def interpret_message(text):
             if decision.get("route") in ("answer", "clarify") and isinstance(decision.get("reply"), str):
                 reply = decision["reply"].strip()
                 if reply:
-                    assistant_state.remember(config.get_current_user_id(), text, reply)
+                    try:
+                        assistant_state.remember(config.get_current_user_id(), text, reply)
+                    except Exception as exc:
+                        logger.warning("Conversation history write failed (%s)", type(exc).__name__)
+                        return reply + "\n\nI couldn't save this exchange to conversation history."
                     return reply
         except Exception as exc:
-            logger.warning("Message interpretation unavailable (%s)", type(exc).__name__)
-    return "I couldn't interpret that message right now. No action was taken. Please try again."
+            code = getattr(exc, "code", None)
+            logger.warning("Message interpretation unavailable (%s, model=%s, status=%s)",
+                           type(exc).__name__, model, code if type(code) is int else "unknown")
+    return ("Chat is temporarily unavailable. No action was taken. "
+            "You can still use /remind or ask for daily check-in status.")
 
-def query_agent(prompt: str, request_id: str | None = None) -> str:
+def forget_conversation():
+    uid = config.get_current_user_id()
+    def clear(state):
+        state.pop("conversation", None)
+        # Keep processed update IDs so clearing memory cannot replay a past action.
+        for receipt in state.get("requests", {}).values():
+            receipt.pop("reply", None)
+    with _agent_lock:
+        chat_sessions.pop(uid, None)
+        assistant_state.mutate(uid, clear)
+
+
+def route_chat(text, update_id):
+    """Complete reminder drafts locally and interpret other chat without tools."""
+    text = text.strip()
+    request_id = str(update_id) if update_id is not None else None
+    new_request = reminders_service.is_unscheduled_request(text)
+    cancel = reminders_service.is_draft_cancel(text)
+    if not (new_request or cancel or reminders_service.reply_time(text)):
+        return interpret_message(text)
+    with _agent_lock:
+        uid = config.get_current_user_id()
+        if new_request:
+            return query_agent(text, request_id, reminder_request=True)
+        try:
+            # A redelivery can arrive after the first reply consumed the draft.
+            receipt = assistant_state.get(uid, "requests", {}).get(request_id)
+            if receipt or reminders_service.has_pending_reminder():
+                if not receipt and text.casefold() == "cancel" and (
+                        uid in gmail_service._drafts or assistant_state.get(uid, "email_draft")):
+                    return "Which draft should I cancel? Reply with cancel reminder or cancel email."
+                return query_agent(text, request_id, reminder_request=False)
+        except Exception as exc:
+            logger.warning("Reminder draft lookup failed (%s)", type(exc).__name__)
+            return "I couldn't check your pending reminder. Use /remind to see your saved reminders."
+    if cancel and text.casefold() != "cancel":
+        return "No reminder is waiting for a time. Use /remind to see your saved reminders."
+    return interpret_message(text)
+
+
+def query_agent(prompt: str, request_id: str | None = None, *, reminder_request: bool | None = None) -> str:
     """Persist bounded dialogue and drafts before reporting the result."""
     import assistant_state
     uid = config.get_current_user_id()
@@ -399,7 +468,10 @@ def query_agent(prompt: str, request_id: str | None = None) -> str:
                 def claim(state):
                     requests = state.setdefault("requests", {})
                     if request_id in requests:
-                        return requests[request_id].get("reply") or "This request was already started. Its result is uncertain; check status before retrying."
+                        receipt = requests[request_id]
+                        if receipt.get("status") == "completed" and "reply" not in receipt:
+                            return "This request was already completed. Its saved reply has been cleared."
+                        return receipt.get("reply") or "This request was already started. Its result is uncertain; check status before retrying."
                     if len(requests) >= 100:
                         del requests[next(iter(requests))]
                     requests[request_id] = {"status": "started"}
@@ -407,22 +479,31 @@ def query_agent(prompt: str, request_id: str | None = None) -> str:
                 duplicate = assistant_state.mutate(uid, claim)
                 if duplicate is not None:
                     return duplicate
-            saved = assistant_state.get(uid, "email_draft")
-            if uid not in gmail_service._drafts and saved:
-                gmail_service._drafts[uid] = saved
-            saved_post = assistant_state.get(uid, "linkedin_draft")
-            if uid not in linkedin_service._drafts and saved_post:
-                linkedin_service._drafts[uid] = saved_post
-            reply = _query_agent(prompt)
-            assistant_state.set_value(uid, "email_draft", gmail_service._drafts.get(uid))
-            assistant_state.set_value(uid, "linkedin_draft", linkedin_service._drafts.get(uid))
-            assistant_state.remember(uid, prompt, reply)
-            if request_id is not None:
-                def finish(state):
+            if reminder_request is None:
+                saved = assistant_state.get(uid, "email_draft")
+                if uid not in gmail_service._drafts and saved:
+                    gmail_service._drafts[uid] = saved
+                saved_post = assistant_state.get(uid, "linkedin_draft")
+                if uid not in linkedin_service._drafts and saved_post:
+                    linkedin_service._drafts[uid] = saved_post
+                reply = _query_agent(prompt)
+            else:
+                reply = reminders_service.conversational_reminder(prompt, reminder_request)
+                if reply is None:
+                    reply = "That reminder is no longer waiting for a time. Use /remind to see saved reminders."
+            def finish(state):
+                if reminder_request is None:
+                    state["email_draft"] = gmail_service._drafts.get(uid)
+                    state["linkedin_draft"] = linkedin_service._drafts.get(uid)
+                assistant_state.append_turn(state, prompt, reply)
+                if request_id is not None:
                     state["requests"][request_id] = {"status": "completed", "reply": reply}
-                assistant_state.mutate(uid, finish)
+            assistant_state.mutate(uid, finish)
             return reply
         except Exception:
+            chat_sessions.pop(uid, None)
+            gmail_service._drafts.pop(uid, None)
+            linkedin_service._drafts.pop(uid, None)
             logger.warning("Assistant state or request failed; automatic retry disabled")
             return "I could not verify this request or save its conversation state. Some actions may have completed; check their status before retrying."
 
@@ -464,7 +545,7 @@ def _query_agent(prompt: str) -> str:
     conversation_only = bool(re.fullmatch(r"\s*(hi|hello|hey|thanks|thank you)[!.\s]*", prompt_lower)) or bool(
         re.match(r"\s*(practice english|help me practice english|correct my english|explain the grammar)\b", prompt_lower)
     )
-    if conversation_only and not requires_tools and openai_client and not _openai_quota_exhausted:
+    if conversation_only and not requires_tools and openai_client:
         openai_res = query_openai(prompt)
         if openai_res:
             return openai_res
@@ -547,7 +628,7 @@ Respond ONLY with the JSON object.
         match = re.search(r'\{.*\}', raw_res, re.DOTALL)
         if match:
             data = json.loads(match.group(0))
-            amt = float(data.get("amount", 0.0))
+            amt = data.get("amount")
             cat = str(data.get("category", "General"))
             desc = str(data.get("description", "Receipt Scan"))
             dt = str(data.get("date", ""))
@@ -558,6 +639,9 @@ Respond ONLY with the JSON object.
                 description=desc,
                 expense_date=dt
             )
+            if "error" in exp:
+                return {"success": False, "message": "I couldn't read a valid receipt amount. Please provide the amount."}
+            amt = exp["amount"]
             return {
                 "success": True,
                 "message": f"🧾 **Receipt Processed & Logged!**\n\n• **Amount:** ₹{amt:,.2f}\n• **Category:** {cat}\n• **Vendor:** {desc}\n• **Date:** {exp.get('date')}",
@@ -565,5 +649,5 @@ Respond ONLY with the JSON object.
             }
         else:
             return {"success": False, "message": "Could not extract standard expense data from this image."}
-    except Exception as e:
-        return {"success": False, "message": f"Failed to parse receipt image: {e}"}
+    except Exception:
+        return {"success": False, "message": "I couldn't verify this receipt entry. Check /expenses before retrying."}

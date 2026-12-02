@@ -7,7 +7,7 @@
 - **Target Platform:** Telegram Bot (`python-telegram-bot` v21+ with JobQueue & async polling)
 - **Primary User / Admin:** Revanth Sir (`ADMIN_USER_ID = 5484600217`)
 - **Default Timezone:** `Asia/Kolkata` (IST)
-- **Deployment Mode:** Hybrid — runs locally via Python virtual environment (`.\venv\`) with headless VBS scripts, and 24/7 on Render cloud (`render.yaml`).
+- **Deployment Mode:** Hybrid — runs locally via Python virtual environment (`.\venv\`) with headless VBS scripts, and as a free Render web service (`render.yaml`).
 - **Core Purpose:** An autonomous, executive-tier personal AI assistant that integrates workstation telemetry, personal data storage, proactive daily briefings/reminders, Google Workspace (Calendar, Gmail, Sheets, Drive), and social integrations (LinkedIn).
 
 ---
@@ -72,7 +72,7 @@
      - 09:00 PM: Evening Habit Check-in.
      - Every 15 seconds: Due reminder checker.
      - Every 30 minutes: Google Sheets auto-sync.
-   - Includes embedded HTTP health server (port 8080) for Render keep-alive pings.
+   - Includes embedded HTTP health server (port 8080) for readiness, Telegram webhooks and OAuth callbacks.
 
 2. **`ai_agent.py`**:
    - Modern `google-genai` SDK implementation with dynamic multi-tier fallback pool (`gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-3.5-flash`).

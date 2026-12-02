@@ -17,6 +17,7 @@ import uuid
 
 import config
 import backup_service
+from reminder_status import CLOSED, delivery_description
 import sheets_service
 
 log = logging.getLogger("SheetsStore")
@@ -177,8 +178,10 @@ def visible_tables(tables):
             [r[k] for k in ("id", "title", "author", "status", "current_page", "total_pages", "rating", "notes", "updated_at")] for r in t["books"]],
         "Notes": [sheets_service.SHEET_TABS["Notes"]["headers"]] + [
             [r[k] for k in ("id", "title", "content", "tags", "created_at")] for r in t["notes"]],
-        "Reminders": [["ID", "Message", "Due At", "Finished", "Repeat Minutes", "Last Delivered"]] + [
-            [r[k] for k in ("id", "message", "remind_at", "triggered", "repeat_interval_minutes", "last_triggered_at")] for r in t["reminders"]],
+        "Reminders": [["ID", "Message", "Due At", "Finished", "Repeat Minutes", "Last Delivered", "Delivery state"]] + [
+            [r["id"], r["message"], r["remind_at"], int(r["triggered"] == CLOSED), r["repeat_interval_minutes"],
+             r["last_triggered_at"], delivery_description(r["triggered"], r["last_triggered_at"], r["is_recurring"])]
+            for r in t["reminders"]],
         "Habit History": [["ID", "Habit ID", "Date"]] + [[r[k] for k in ("id", "habit_id", "log_date")] for r in t["habit_logs"]],
     }
     return result

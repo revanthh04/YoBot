@@ -23,7 +23,7 @@ An asynchronous, cloud-native Telegram AI personal assistant built in Python. Po
 - **📊 Google Sheets Live Cloud Sync:** Instant SQLite transactions coupled with non-blocking background synchronization to a live Google Spreadsheet dashboard accessible directly from your phone.
 - **🎙️ Voice & Multimodal:** Supports voice message transcription, receipt image recognition, and Edge-TTS voice replies.
 - **🔒 Multi-Tenant Privacy Isolation:** Thread-safe user session isolation via Python `contextvars`, allowing seamless sharing with friends while keeping personal records private.
-- **⚡ 24/7 Cloud Resilience:** Built-in HTTP health server and self-pinger. The free deployment does not guarantee uninterrupted operation or durable local storage.
+- **Cloud availability:** Incoming Telegram webhooks can wake the free Render service. Scheduled jobs run while the process is awake. See [the operating limits and roadmap](ROADMAP.md).
 
 ---
 
@@ -103,11 +103,13 @@ Simply open [@Revu04_bot](https://t.me/Revu04_bot) on Telegram and start chattin
 
 ## 🧪 Testing & Verification
 
-YoBot includes an automated 18-parameter diagnostic suite and a synthetic QA inspector agent:
+Run the offline regression suite with the project dependencies installed. It uses temporary databases and substitutes for external services.
+
 ```bash
-python test_suite.py          # Runs all 18 subsystem tests
-python qa_inspector_agent.py   # Runs live 12-parameter production audit
+python test_suite.py
 ```
+
+The separate `--live` diagnostics can contact external accounts and write records.
 
 ---
 
@@ -124,7 +126,7 @@ Run `python test_suite.py` or `python -m unittest discover -s tests -v` for the 
 
 The original diagnostics are available only through `python test_suite.py --live`. They modify databases and the clipboard, call paid AI services, and can create or overwrite Google Sheets. They are not the default verification path.
 
-Access is closed by default (`OPEN_ACCESS=false`). The admin and IDs in `ALLOWED_USER_IDS` can use the bot; Gmail, Calendar, Sheets, LinkedIn, and workstation controls are admin-only. AI-provided user IDs cannot override the authenticated user. The admin's Google Sheet exports only the admin's records and is a **one-way SQLite export**, not a two-way database.
+Access is closed by default (`OPEN_ACCESS=false`). Personal commands and AI replies require a private Telegram chat. Approved users can link their own Google account where multi-user OAuth is configured. Workstation controls, LinkedIn and the owner recovery workbook require owner access. A guest's identity comes from the Telegram update. Use `/forgetchat` to review and confirm deletion of your own recent AI dialogue and cached replies.
 
 `YOBOT_DATA_DIR` optionally selects the directory containing all six SQLite files, `data_vault_backup.json`, and `sheets_config.json`. If omitted, the project directory is used as before. Before switching directories, stop the bot and copy the existing databases and vault into the new directory, then restart one bot instance. Do not point it at an empty directory expecting an automatic migration.
 
@@ -132,13 +134,13 @@ The checked-in Render blueprint still uses the free plan. Render documents that 
 
 See [BUGFIX_REPORT.md](BUGFIX_REPORT.md) for verified fixes and remaining work.
 
-## Pending durable Sheets migration
+### Check a reminder delivery
 
-The bot runs on the free Render web service configured by render.yaml; GitHub stores its source. SHEETS_DURABLE_STORAGE remains false until OAuth access is renewed and the explicit migration succeeds. Existing export behavior remains active in this release.
+Send `/remind history` in your private chat to see recent delivery outcomes. A timeout can mean Telegram received a reminder even though YoBot missed its acknowledgement. YoBot pauses that reminder so it cannot send the same occurrence again automatically. Check your chat before scheduling a replacement. See [reminder recovery](REMINDER_RELIABILITY.md) for rate limits, recurring schedules and restart behavior.
 
-The new opt-in storage code includes all seven admin tables, startup recovery, atomic snapshots, deletion recovery, stale-writer checks, and pending-save warnings. Guest records are excluded from the admin workbook. Use manage_sheets_store.py --bootstrap once only after validating Google access, then --verify-recovery. Do not enable the flag before successful migration. Recovery tabs and dashboard views are managed by the bot; edit records through Telegram. Free Render availability limits still apply.
+## Durable Sheets recovery
 
-The reminder parser now accepts after, within and with in as relative delays, and Telegram code formatting no longer exposes internal placeholders. Tests cover the reported examples. Live Google refresh currently reports invalid_grant and needs reauthorization before migration can be completed.
+When Sheets recovery is enabled, the owner workbook holds seven hidden recovery tables and a separate assistant-state tab. On startup YoBot validates the owner snapshot before accepting traffic. Visible dashboards are exports. See [storage history](SHEETS_STORAGE_STATUS.md) and [the release checklist](ROADMAP.md#release-and-recovery) before a deployment. Bootstrap applies to a new installation and must not be repeated against a working store.
 
 ### Free voice replies
 
@@ -181,7 +183,7 @@ The owner uses a separate hidden `_assistant_state` tab when
 `SHEETS_DURABLE_STORAGE=true`; guest conversation state stays in
 `YOBOT_DATA_DIR/assistant_state.db` and requires persistent disk storage to survive
 host replacement. Guest conversations are never copied to the owner's workbook.
-The explicitly accepted paired check-in stores its replies in the owner's workbook.
+The paired check-in stores its replies in the owner's workbook.
 Do not run multiple bot instances. Conflicting state writes fail closed.
 
 The new state worksheet is created on the first authorized state write. Existing
@@ -192,15 +194,18 @@ uses the existing Sheets connection and requires no new credentials.
 Ask for Aishwarya's daily check-in with both times (for example 8:30 AM and 10:30 PM).
 The morning prompt requests today's plan; the evening prompt requests results,
 a short daily summary, and tomorrow's plan. The proposal sends no invitation.
-Aishwarya must already be an allowed user, connect to Revanth, and send
-`accept daily check-in` in her own private bot chat. Replies are shared with
-Revanth. Either participant can send `stop daily check-in` or
-`daily check-in status`. A schedule change requires stopping and proposing again.
-Prompts are delivered only within 30 minutes of their scheduled time; downtime
-outside that window causes a skipped prompt, not a stale catch-up message.
-Only replies to a recognized check-in prompt are collected (text or transcribed
-voice). Retention is bounded to the last 60 prompts. Use status to review replies;
-automatic summary forwarding is not part of this update.
+Aishwarya must be an allowed user and connect to Revanth in her private chat.
+An existing connection activates a saved schedule. Each prompt says her reply
+will be shared with Revanth. YoBot forwards text or a voice transcript only
+when she replies to a recognized prompt. Either participant can send
+`stop daily check-in`, `daily check-in status`, or `weekly check-in summary`.
+The summary counts recorded plans and evening reports over seven local dates.
+An absent report gives no evidence about whether the work was completed.
+
+Prompts have a 30-minute catch-up window. The active workflow keeps up to
+60 prompt records. Replacing a stopped schedule for the same pair retains
+these records and closes its old prompts to new replies. A delivery
+marked uncertain needs review before sending a new message.
 
 Telegram messages have a durable outbox with delivery states. Send
 `telegram outbox` to review recent entries. A timeout or crash after claiming a
@@ -220,4 +225,4 @@ Validation: `python -m unittest discover -s tests -p test_assistant_reliability.
 runs dependency-free behaviour checks. Run the complete existing `python test_suite.py`
 after installing requirements before deployment. Never use `--live` for offline QA.
 
-Deployment prerequisite: set `GOOGLE_SPREADSHEET_ID` in Render to the existing recovery workbook before deploying this cleanup. Runtime `sheets_config.json` is no longer distributed with the source. Full offline regression validation completed on December 2, 2026: 111 tests passed.
+Deployment prerequisite: set `GOOGLE_SPREADSHEET_ID` in Render to the existing recovery workbook before deploying this cleanup. Runtime `sheets_config.json` is no longer distributed with the source. See [the release notes](ROADMAP.md) for test coverage and recovery checks.

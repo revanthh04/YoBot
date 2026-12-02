@@ -4,7 +4,8 @@ import re
 import logging
 import asyncio
 import json
-from datetime import time
+from datetime import time, timedelta
+import time as clock
 import tempfile
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import threading
@@ -12,6 +13,7 @@ from html import escape
 
 from telegram import Update
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -22,6 +24,7 @@ from telegram.ext import (
 
 import config
 import ai_agent
+import checkin_service
 import device_service
 import notes_service
 import habits_service
@@ -117,7 +120,7 @@ async def send_rich_reply(update: Update, text: str):
         clean = re.sub(r'<[^>]+>', '', html_text)
         await update.message.reply_text(clean)
 
-# Lightweight HTTP Health Check Server (for 24/7 Render keep-alive)
+# Public health, OAuth callback and Telegram webhook server
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         import telegram_webhook
@@ -178,31 +181,9 @@ def start_health_server(port=8080):
         thread.start()
         logger.info(f"Health check HTTP server running on port {port}")
     except Exception as e:
+        if os.getenv("RENDER_EXTERNAL_URL"):
+            raise RuntimeError(f"Could not start Telegram webhook server on port {port}") from e
         logger.warning(f"Could not start health check server on port {port}: {e}")
-
-def keep_alive_self_pinger(service_url: str = "https://jarvis-bot-rhuk.onrender.com/", interval_seconds: int = 480):
-    """
-    Automated keep-alive self-pinger.
-    Periodically sends an HTTP request to the public Render URL every 8 minutes.
-    Generates genuine incoming HTTP traffic, resetting Render's 15-minute inactivity idle timer
-    so the container NEVER spins down into sleep mode.
-    """
-    import time
-    import requests
-    # Wait 60 seconds after startup before starting ping loop
-    time.sleep(60)
-    logger.info(f"Keep-alive self-pinger active for {service_url} (interval: {interval_seconds}s)")
-    while True:
-        try:
-            resp = requests.get(service_url, timeout=20)
-            logger.info(f"Keep-alive self-ping dispatched: HTTP {resp.status_code}")
-        except Exception as e:
-            logger.warning(f"Keep-alive self-ping notice: {e}")
-        time.sleep(interval_seconds)
-
-def start_keep_alive_pinger():
-    t = threading.Thread(target=keep_alive_self_pinger, daemon=True)
-    t.start()
 
 # Security check decorator
 def restricted(func):
@@ -215,6 +196,11 @@ def restricted(func):
             logger.warning(f"Unauthorized access attempt by user {user_id}")
             if update.message:
                 await update.message.reply_text("⛔ Access Denied.")
+            return
+        chat = update.effective_chat
+        if not chat or chat.type != "private":
+            if update.message:
+                await update.message.reply_text("Please use your private YoBot chat for this request.")
             return
         # Set context-isolated active user for this async request
         name = user.first_name or "Friend"
@@ -243,9 +229,6 @@ async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted
 async def cmd_google(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private":
-        await update.message.reply_text("For your privacy, manage Google connections in your private YoBot chat.")
-        return
     command = update.message.text.split()[0].split("@")[0].lower()
     try:
         if command == "/connectgoogle":
@@ -260,6 +243,21 @@ async def cmd_google(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         result = "Google connection settings are temporarily unavailable. Nothing was shared with another user. Please try again later."
     await update.message.reply_text(result, disable_web_page_preview=True)
+
+
+@restricted
+async def cmd_forgetchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.args != ["confirm"]:
+        await update.message.reply_text(
+            "Send /forgetchat confirm to clear your recent AI conversation and cached answers "
+            "from YoBot. Your notes, tasks, drafts, shared check-ins and Telegram chat are kept.")
+        return
+    try:
+        await asyncio.to_thread(ai_agent.forget_conversation)
+    except Exception:
+        await update.message.reply_text("I couldn't verify the deletion. Please try /forgetchat confirm again.")
+        return
+    await update.message.reply_text("Cleared your recent AI conversation and cached answers from YoBot.")
 
 
 @restricted
@@ -279,6 +277,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• `/clipboard [text]` — View or set PC clipboard\n"
             "• `/vault` — Data Guardian database backup & integrity status\n\n"
             "**Personal Assistant Commands:**\n"
+            "• `/forgetchat` — Clear recent AI conversation memory\n"
             "• `/tasks` — Manage your to-do list\n"
             "• `/notes [query]` — Second Brain notes search\n"
             "• `/books` — Track reading list and book page progress\n"
@@ -302,6 +301,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "I am ready to assist you with your daily tasks, spendings, notes, and English coaching!\n\n"
             "**Your Personal Commands:**\n"
             "• `/expenses` — Track your personal spendings\n"
+            "• `/forgetchat` — Clear recent AI conversation memory\n"
             "• `/tasks` — Manage your personal to-do list\n"
             "• `/notes [query]` — Save and search personal notes\n"
             "• `/books` — Track your reading list and page progress\n"
@@ -398,7 +398,7 @@ async def cmd_notes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         recent = notes_service.list_notes(limit=5)
         if not recent:
-            await update.message.reply_text("🧠 Second Brain is empty. Ask YoBot: *'Note down server password is...'*" )
+            await update.message.reply_text("🧠 Second Brain is empty. Ask YoBot: *'Remember my reading list for this month'*" )
             return
         lines = ["🧠 **Recent Notes:**"]
         for n in recent:
@@ -537,18 +537,22 @@ async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not args:
         active = reminders_service.list_active_reminders()
         if not active:
-            await send_rich_reply(update, "⏰ No active reminders.\n\nSet one by saying: *'Remind me every 20 mins to drink water'* or use:\n• `/remind 15 Call client` (one-time)\n• `/remind every 20 Drink water` (recurring)\n• `/remind stop water` (to stop)")
+            await send_rich_reply(update, "⏰ No active reminders. Use /remind history to check past or paused deliveries.\n\nSet one by saying: *'Remind me every 20 mins to drink water'* or use:\n• `/remind 15 Call client` (one-time)\n• `/remind every 20 Drink water` (recurring)\n• `/remind stop water` (to stop)")
         else:
             lines = ["⏰ **Active Scheduled Reminders:**"]
             for r in active:
                 rec_badge = f" *(Repeats every {r['repeat_interval_minutes']} mins)*" if r.get('is_recurring') else ""
                 lines.append(f"• **[#{r['id']}] {r['message']}**\n  Next: {r['remind_at']}{rec_badge}")
-            lines.append("\n_Tip: Tell YoBot 'stop <reminder>' or use `/remind stop <name>` to cancel._")
+            lines.append("\nUse /remind history to check past or paused deliveries.\n_Tip: Tell YoBot 'stop <reminder>' or use `/remind stop <name>` to cancel._")
             await send_rich_reply(update, "\n".join(lines))
         return
 
     sub = args[0].lower()
-    if sub in ["stop", "cancel"]:
+    if sub == "history":
+        history = await asyncio.to_thread(reminders_service.describe_reminder_history)
+        for start in range(0, len(history), 2000):
+            await update.message.reply_text(history[start:start + 2000])
+    elif sub in ["stop", "cancel"]:
         keyword = " ".join(args[1:]) if len(args) > 1 else ""
         res = await asyncio.to_thread(reminders_service.stop_recurring_reminders, keyword=keyword)
         await send_rich_reply(update, f"⏰ {res['status_message']}")
@@ -833,22 +837,31 @@ async def _send_briefing(context, user_id):
         logger.error(f"Failed to send briefing: {e}")
 
 async def check_reminders_job(context: ContextTypes.DEFAULT_TYPE):
-    due = reminders_service.get_due_reminders()
+    job = getattr(context, "job", None)
+    if job and job.data.get("retry_at", 0) > clock.monotonic():
+        return
+    due = await asyncio.to_thread(reminders_service.get_due_reminders)
     for rem in due:
         rem_id = rem["id"]
         is_rec = rem.get("is_recurring", False)
         interval = rem.get("repeat_interval_minutes", 0)
         user_id = rem["user_id"]
+        if not config.is_authorized(user_id):
+            continue
         recipient_title = "REVANTH SIR" if config.is_admin(user_id) else "YOU"
 
-        reminder_text = escape(rem["message"])
+        # Reserve room for the heading, timing and controls after Telegram parses HTML.
+        encoded = rem["message"].encode("utf-16-le")
+        body = rem["message"] if len(encoded) <= 7400 else encoded[:7400].decode("utf-16-le", errors="ignore") + "… (Full text: /remind history)"
+        reminder_text = escape(body)
         try:
             from datetime import datetime
             due_at = datetime.fromisoformat(rem.get("remind_at", ""))
             if due_at.tzinfo is None:
                 due_at = config.get_tz().localize(due_at)
             if (datetime.now(config.get_tz()) - due_at).total_seconds() > 90:
-                reminder_text += "\n<i>Delayed reminder, originally due " + escape(due_at.astimezone(config.get_tz()).strftime("%d %b, %I:%M %p")) + ".</i>"
+                label = "Delayed retry, scheduled for " if rem["delivery_state"] == reminders_service.RETRY_DUE else "Delayed reminder, originally due "
+                reminder_text += "\n<i>" + label + escape(due_at.astimezone(config.get_tz()).strftime("%d %b, %I:%M %p")) + ".</i>"
         except (ValueError, TypeError):
             pass
         if is_rec and interval > 0:
@@ -856,19 +869,31 @@ async def check_reminders_job(context: ContextTypes.DEFAULT_TYPE):
                 f"⏰ <b>RECURRING REMINDER FOR {recipient_title}</b>\n\n"
                 f"• {reminder_text}\n\n"
                 f"<i>Repeats every {interval} mins.\n"
-                f"To stop: tell YoBot 'stop {reminder_text}' or send /remind stop</i>"
+                "To stop this reminder, send /remind stop followed by a keyword.</i>"
             )
         else:
             msg = f"⏰ <b>REMINDER FOR {recipient_title}</b>\n\n• {reminder_text}"
 
         try:
-            await context.bot.send_message(chat_id=user_id, text=msg, parse_mode=ParseMode.HTML)
-            if is_rec and interval > 0:
-                await asyncio.to_thread(reminders_service.reschedule_recurring_reminder, rem_id, interval)
+            if not await asyncio.to_thread(reminders_service.claim_delivery, rem):
+                continue
+            try:
+                await context.bot.send_message(chat_id=user_id, text=msg, parse_mode=ParseMode.HTML)
+            except RetryAfter as exc:
+                delay = exc.retry_after
+                if job:
+                    seconds = delay.total_seconds() if isinstance(delay, timedelta) else delay
+                    job.data["retry_at"] = clock.monotonic() + max(15, seconds)
+                await asyncio.to_thread(reminders_service.finish_delivery, rem, retry_after=delay)
+                return
+            except (BadRequest, Forbidden):
+                await asyncio.to_thread(reminders_service.finish_delivery, rem)
             else:
-                await asyncio.to_thread(reminders_service.mark_reminder_triggered, rem_id)
-        except Exception as e:
-            logger.error(f"Failed to send reminder {rem_id} to user {user_id}: {e}")
+                await asyncio.to_thread(reminders_service.finish_delivery, rem, delivered=True)
+        except Exception as exc:
+            # An uncertain send or a failed receipt write must never cause a replay.
+            logger.warning("Reminder #%s delivery could not be verified (%s)", rem_id, type(exc).__name__)
+
 
 # Scheduled Jobs
 async def scheduled_morning_briefing(context: ContextTypes.DEFAULT_TYPE):
@@ -901,10 +926,15 @@ async def interpret_chat(update, context, text):
         and (original.text or "").startswith(("YoBot daily check-in", "Telegram message from "))
     ):
         return None
-    if text.strip().casefold().rstrip(".!") in {"daily check-in status", "stop daily check-in",
+    if text.strip().casefold().rstrip(".!") in {"daily check-in status", "weekly check-in summary", "stop daily check-in",
             "accept daily check-in", "connect me to revanth", "disconnect from revanth", "telegram outbox"}:
         return None
-    return await asyncio.to_thread(ai_agent.interpret_message, text)
+    if re.fullmatch(r"(?:hi|hello|hey)(?:[\s,!]+how (?:are )?you(?: doing)?)?[\s.!?]*",
+                    text.strip(), re.I):
+        return f"Hi, {config.get_current_user_name()}! What’s on your mind?"
+    if config.is_admin(update.effective_user.id) and checkin_service.is_explicit_schedule(text):
+        return None
+    return await asyncio.to_thread(ai_agent.route_chat, text, getattr(update, "update_id", None))
 
 
 @restricted
@@ -913,7 +943,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_msg:
         return
 
-    import checkin_service
     import telegram_relay
     try:
         answer = await interpret_chat(update, context, user_msg)
@@ -991,7 +1020,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         transcript = await asyncio.to_thread(ai_agent.transcribe_audio, audio_data)
-        import checkin_service
         reply_text = await interpret_chat(update, context, transcript)
         if reply_text is None:
             if await checkin_service.handle(update, context, transcript):
@@ -1073,12 +1101,12 @@ def main():
 
     port = int(os.environ.get("PORT", 8080))
     start_health_server(port)
-    start_keep_alive_pinger()
 
     app = ApplicationBuilder().token(config.TELEGRAM_BOT_TOKEN).build()
 
     # Commands
     app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("forgetchat", cmd_forgetchat))
     app.add_handler(CommandHandler(["connectgoogle", "confirmgoogle", "disconnectgoogle", "googlestatus"], cmd_google))
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler(["device", "pc"], cmd_device))
@@ -1116,8 +1144,7 @@ def main():
         tz = config.get_tz()
         job_queue.run_daily(scheduled_morning_briefing, time(hour=8, minute=0, tzinfo=tz))
         job_queue.run_daily(scheduled_evening_habits, time(hour=21, minute=0, tzinfo=tz))
-        job_queue.run_repeating(check_reminders_job, interval=15, first=5)
-        import checkin_service
+        job_queue.run_repeating(check_reminders_job, interval=15, first=5, data={})
         job_queue.run_repeating(checkin_service.tick, interval=60, first=30)
         job_queue.run_repeating(scheduled_sheets_sync_job, interval=1800, first=60)
         job_queue.run_repeating(recover_pending_save, interval=30, first=30, data={})

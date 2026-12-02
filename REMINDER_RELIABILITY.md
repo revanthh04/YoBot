@@ -11,22 +11,25 @@ retrying the action.
 This applies to all authorized users, including Revanth and Aishwarya. Regression
 tests create the exact follow-up for two identities, advance to its due time,
 and verify both messages target their own Telegram chats exactly once in a
-successful uninterrupted run. Failed sends remain pending for retry.
+successful uninterrupted run.
 
-## Storage and delivery
+A reminder request without a time keeps its subject for ten minutes. A reply such as `morning 7` or `7:15 in the evening` completes the pending request for that user. The reply reports the saved time. YoBot consumes the pending request before inserting the reminder and restores it when the time is invalid. A repeated Telegram update returns its existing receipt. If an unscheduled draft has expired, use `/remind` to inspect saved reminders.
 
-The current free Render instance still uses ephemeral SQLite. Google Sheets
-durable recovery is disabled pending Google reauthorization and migration.
-The external PostgreSQL account database is also not connected. Code changes
-cannot make local files persist across Render restarts or deployments. The
-deployments between the reported reminder's creation and its scheduled time
-could have removed it even if the model did save it. The transcript cannot prove
-whether that specific row was saved before the restart.
+## Delivery and recovery on the improvement branch
 
-Until durable storage exists, every new reminder confirmation warns that a
-restart or deployment can erase it. A request about missed reminders reads the
-authenticated user's recent history, distinguishes delivery from closure, and
-does not treat missing local records as proof that a reminder was never set.
+Before sending a due occurrence, the scheduler claims its row in SQLite. The claim must match the user, reminder ID, scheduled time and previous state. In owner Sheets mode, the scheduler also verifies the claim in the recovery workbook. In local vault mode it saves the claim to the vault. In guest Sheets mode, the guest's SQLite row is authoritative. This does not give guests recovery across host replacement.
+
+| Outcome | Scheduler behavior |
+| --- | --- |
+| Telegram confirms delivery | Record the delivery time. Close a one-time reminder or schedule the next recurrence. A concurrent stop or deletion wins. |
+| Telegram explicitly rate-limits a send | Defer that occurrence until the specified delay (at least one scheduler interval). The running reminder job also waits before sending other due alerts. Allow one retry. The retry time is saved on the row. |
+| Telegram rejects the message, or rate-limits the retry | Record a rejected delivery and pause the reminder. |
+| Telegram times out, the process stops mid-send, or the receipt cannot be saved | A recovered hold means delivery is uncertain. Skip automatic replay of that occurrence. A recurring schedule with an uncertain outcome also pauses for review. |
+| The pre-send backup cannot be verified | Skip the send. A subsequent poll can retry the claim while the local process has the unsent row. |
+
+Use `/remind history` in the recipient's private chat to review recent deliveries. Check the actual chat before setting a replacement for a paused reminder. There is a small window between persisting the hold and contacting Telegram when interruption can cause a missed notification. The prior release cannot interpret the new paused or deferred states after rollback. Inspect delivery history before rollback and record any pending retry that needs review. The existing SQLite columns and hidden Sheets snapshot format remain compatible.
+
+SQLite and its local vault alone can disappear on a free host. The bot warns users whose reminders lack owner Sheets recovery or a configured persistent disk. The available records cannot establish what happened to an individual reminder from a previous deployment.
 
 After a successful durable Sheets recovery, pending overdue reminders are kept
 for catch-up delivery. Messages delayed by more than 90 seconds show their
@@ -37,15 +40,8 @@ YOBOT_DATA_DIR to the persistent mount and YOBOT_PERSISTENT_DISK=true.
 
 Neither SQLite nor Sheets solves free-host sleep or downtime. Even with durable
 records, an offline bot cannot deliver at the scheduled minute. Delivery can
-catch up after recovery; it is not an uptime guarantee. Telegram sending and
-database bookkeeping are separate actions, so a crash between them can also
-make delivery uncertain. No claim of exactly-once delivery is made across
-crashes.
+catch up after recovery; it is not an uptime guarantee. A provider acknowledgement and a local or cloud receipt are separate operations. A paused delivery requires review.
 
-## Next required infrastructure step
+## Guest reminder storage
 
-Complete the external database setup or reconnect Google and migrate the durable
-store before relying on important future reminders. Personal Google connections
-and their PostgreSQL setup are described in GOOGLE_MULTIUSER_SETUP.md. The current
-Sheets recovery implementation persists only owner records; guest reminders
-need their own durable backend before restart protection can be promised.
+Guest reminders live in the guest's SQLite records. Before replacing a host with ephemeral storage, verify which records need to be preserved. See [release and recovery](ROADMAP.md#release-and-recovery) and [personal Google account setup](GOOGLE_MULTIUSER_SETUP.md).

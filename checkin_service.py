@@ -17,25 +17,37 @@ def is_workflow_request(text):
     return bool(re.search(r"\b(aishwarya|ishwarya)\b", text, re.I) and
                 re.search(r"\b(daily|every morning|every day|every night|recurring|check.in)\b", text, re.I))
 
+def is_explicit_schedule(text):
+    """Recognize a complete setup instruction before the conversational model."""
+    clock = r"\d{1,2}:\d{2}\s*[ap]m"
+    wording = " ".join(text.casefold().replace("’", "'").split())
+    return bool(re.fullmatch(
+        r"(?:please )?(?:set up|configure|schedule) daily check-ins? for (?:aishwarya|ishwarya)"
+        r"(?:\s*:\s*ask for her day's plan at " + clock +
+        r" and collect her completed work, day summary,? and tomorrow's plan at " + clock +
+        r"| at " + clock + r" and " + clock + r")"
+        r"(?:,? every day)?(?: in [a-z_]+/[a-z_]+)?[.!]?", wording))
+
 def propose(text, recipient):
     if not is_workflow_request(text):
         return None
     lower = text.lower()
     # Explicit AM/PM schedules do not need a model call. Require a setup
     # instruction so a question about an existing schedule cannot create one.
-    if re.match(r"(?:please\s+)?(?:set up|setup|create|configure|schedule)\b", lower):
-        matches = re.findall(r"(?<![\d:])(\d{1,2}):(\d{2})\s*([ap])\.?m\.?\b", lower)
-        if len(matches) == 2:
-            zones = re.findall(r"\b[A-Za-z_]+/[A-Za-z_]+\b", text)
-            if zones and any(zone != config.USER_TIMEZONE for zone in zones):
-                return f'Check-ins currently use {config.USER_TIMEZONE}. Nothing was changed.'
-            values = []
-            for hour, minute, period in matches:
-                hour, minute = int(hour), int(minute)
-                if not 1 <= hour <= 12 or not 0 <= minute <= 59:
-                    return 'Please provide valid AM/PM times. Nothing was changed.'
-                values.append(f'{hour % 12 + (12 if period == "p" else 0):02d}:{minute:02d}')
-            return configure_daily_checkin(*values)
+    if not re.match(r"(?:please\s+)?(?:set up|setup|create|configure|schedule)\b", lower):
+        return None
+    matches = re.findall(r"(?<![\d:])(\d{1,2}):(\d{2})\s*([ap])\.?m\.?\b", lower)
+    if len(matches) == 2:
+        zones = re.findall(r"\b[A-Za-z_]+/[A-Za-z_]+\b", text)
+        if zones and any(zone != config.USER_TIMEZONE for zone in zones):
+            return f'Check-ins currently use {config.USER_TIMEZONE}. Nothing was changed.'
+        values = []
+        for hour, minute, period in matches:
+            hour, minute = int(hour), int(minute)
+            if not 1 <= hour <= 12 or not 0 <= minute <= 59:
+                return 'Please provide valid AM/PM times. Nothing was changed.'
+            values.append(f'{hour % 12 + (12 if period == "p" else 0):02d}:{minute:02d}')
+        return configure_daily_checkin(*values)
     # Fast path for the user's original example; other schedules reach the AI tool.
     times = re.findall(r"(?<!\d)(\d{1,2}:\d{2})(?!\d)", lower)
     if (times == ['8:30', '10:30'] and 'morning' in lower and
@@ -105,7 +117,19 @@ async def handle(update, context, transcript=None):
         if result:
             await update.message.reply_text(result)
             return True
-    if choice in ('accept daily check-in', 'stop daily check-in', 'daily check-in status'):
+    if choice in ('daily check-in status', 'weekly check-in summary'):
+        workflow = await asyncio.to_thread(store.get, owner(), 'checkin')
+        if not workflow:
+            result = 'No daily check-in has been proposed.'
+        elif uid != owner() and uid != workflow['recipient']:
+            return False
+        elif choice == 'weekly check-in summary':
+            result = weekly_summary(workflow, datetime.now(config.get_tz()).date())
+        else:
+            result = format_status(workflow)
+        await update.message.reply_text(result)
+        return True
+    if choice in ('accept daily check-in', 'stop daily check-in'):
         def change(state):
             workflow = state.get('checkin')
             if not workflow:
@@ -123,9 +147,6 @@ async def handle(update, context, transcript=None):
             if choice == 'stop daily check-in':
                 workflow['status'] = 'stopped'
                 return 'Daily check-in stopped.'
-            responses = workflow.get('responses', {})
-            recent = '\n'.join(f'{key}: {value}' for key, value in list(responses.items())[-4:])
-            return 'Daily check-in: ' + workflow['status'] + ('\nRecent replies:\n' + recent if recent else '\nNo replies recorded yet.')
         result = await asyncio.to_thread(store.mutate, owner(), change)
         await update.message.reply_text(result)
         return True
@@ -140,7 +161,7 @@ async def handle(update, context, transcript=None):
             if not workflow or workflow['status'] != 'active':
                 return 'This check-in is no longer active. Your reply was not stored.'
             key = next((key for key, value in workflow['deliveries'].items()
-                        if value.get('message_id') == original.message_id), None)
+                        if value.get('message_id') == original.message_id and not value.get('closed')), None)
             if key is None:
                 return 'I could not match that prompt to the active check-in. Your reply was not stored.'
             # Claim each Telegram reply before sharing it. Edits sent as new replies
@@ -214,16 +235,15 @@ async def tick(context):
     slots = [(label, *map(int, workflow.get(label + '_time', default).split(':')))
              for label, default in [('morning', '08:30'), ('evening', '22:30')]]
     import telegram_relay
-    if not await asyncio.to_thread(telegram_relay.connection, workflow['recipient']):
-        return
     due = any(0 <= (now - now.replace(hour=h, minute=m, second=0, microsecond=0)).total_seconds() < 1800
               and now.date().isoformat() + ' ' + label not in workflow['deliveries']
               for label, h, m in slots)
-    if not due:
+    if not due or not await asyncio.to_thread(telegram_relay.connection, workflow['recipient']):
         return
+    expected_id = workflow['id']
     def claim(state):
         workflow = state.get('checkin')
-        if not workflow or workflow['status'] != 'active' or not config.is_authorized(workflow['recipient']):
+        if not workflow or workflow['id'] != expected_id or workflow['status'] != 'active' or not config.is_authorized(workflow['recipient']):
             return None
         # A short catch-up window avoids sending stale prompts after long downtime.
         for label, hour, minute in slots:
@@ -274,28 +294,69 @@ def configure_daily_checkin(morning_time: str = '08:30', evening_time: str = '22
     def change(state):
         previous = state.get('checkin')
         if previous and previous['status'] in ('active', 'awaiting_consent', 'awaiting_connection'):
+            if (previous.get('morning_time', '08:30') == morning_time and
+                    previous.get('evening_time', '22:30') == evening_time):
+                status = {'active': 'Active.', 'awaiting_consent': 'Awaiting consent.',
+                          'awaiting_connection': 'Waiting for Aishwarya to connect to Revanth in YoBot.'}
+                return (f'Check-in already saved for {morning_time} and {evening_time} '
+                        f'({config.USER_TIMEZONE}). ' + status[previous['status']])
             return 'A daily check-in already exists. Stop it before proposing a different schedule.'
         state['checkin'] = {'id': uuid.uuid4().hex, 'recipient': telegram_relay.AISHWARYA,
             'status': 'awaiting_connection', 'created': datetime.now(config.get_tz()).isoformat(),
             'morning_time': morning_time, 'evening_time': evening_time,
             'deliveries': {}, 'responses': {}}
-        active = enable_linked_schedule(state['checkin'])
+        current = state['checkin']
+        if previous and previous.get('recipient') == current['recipient']:
+            # Retain the paired history and the claim for any slot already sent
+            # today. Replies to prompts from the previous schedule stay closed.
+            current['deliveries'] = {key: dict(delivery, closed=True)
+                                     for key, delivery in previous['deliveries'].items()}
+            current['responses'] = previous['responses']
+            current['reviews'] = previous.get('reviews', {})
+        active = enable_linked_schedule(current)
         status = 'Active.' if active else 'Waiting for Aishwarya to connect to Revanth in YoBot.'
         return f'Check-in saved for {morning_time} and {evening_time} ({config.USER_TIMEZONE}). {status}'
     return store.mutate(owner(), change)
+
+def excerpt(text, limit):
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def format_status(workflow):
+    lines = ['Daily check-in: ' + workflow['status']]
+    # ISO dates sort naturally. Within a day, morning precedes evening.
+    def slot_order(key):
+        day, label = key.split()
+        return day, label == 'evening'
+    for key in sorted(workflow['deliveries'], key=slot_order)[-4:]:
+        lines.append(key + ': ' + workflow['deliveries'][key]['status'])
+        if key in workflow['responses']:
+            lines.append('Reply: ' + excerpt(workflow['responses'][key], 400))
+    return '\n'.join(lines)
+
+
+def weekly_summary(workflow, today):
+    first = today - timedelta(days=6)
+    responses = workflow['responses']
+    days = [str(first + timedelta(days=i)) for i in range(7)]
+    plans = sum(day + ' morning' in responses for day in days)
+    evenings = [day for day in days if day + ' evening' in responses]
+    plan_label = 'morning plan' if plans == 1 else 'morning plans'
+    update_label = 'evening update' if len(evenings) == 1 else 'evening updates'
+    lines = [f'Check-ins from {first} to {today}',
+             f'{plans} {plan_label} and {len(evenings)} {update_label} recorded.']
+    for day in evenings:
+        lines.append(day + ': ' + excerpt(responses[day + ' evening'], 220))
+    if not evenings:
+        lines.append('No evening reports to summarize yet.')
+    return '\n'.join(lines)
+
 
 @config.require_admin
 def daily_checkin_status() -> str:
     """Read the daily check-in status, recent delivery outcomes and recorded replies."""
     workflow = store.get(owner(), 'checkin')
-    if not workflow:
-        return 'No daily check-in exists.'
-    lines = ['Daily check-in: ' + workflow['status']]
-    for key in sorted(workflow['deliveries'])[-4:]:
-        lines.append(key + ': ' + workflow['deliveries'][key]['status'])
-        if key in workflow['responses']:
-            lines.append('Reply: ' + workflow['responses'][key])
-    return '\n'.join(lines)
+    return format_status(workflow) if workflow else 'No daily check-in exists.'
 
 @config.require_admin
 def stop_daily_checkin() -> str:

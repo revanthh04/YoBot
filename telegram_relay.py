@@ -45,9 +45,38 @@ def pending(action, body=None):
 def cloud_state(action, body=None):
     import sheets_store
     service, sid = sheets_store.connect()
-    values = service.spreadsheets().values()
+    api = service.spreadsheets()
+    values = api.values()
     target = "'_telegram_relay'!A1:B1"
-    rows = values.get(spreadsheetId=sid, range=target).execute().get("values", [])
+    from googleapiclient.errors import HttpError
+    try:
+        rows = values.get(spreadsheetId=sid, range=target).execute().get("values", [])
+    except HttpError as exc:
+        if exc.resp.status != 400:
+            raise
+        # Sheets also returns 400 for unrelated invalid requests. Verify that
+        # the worksheet itself is missing before treating this as a new relay.
+        meta = api.get(spreadsheetId=sid, fields="sheets(properties(sheetId,title))").execute()
+        sheets = [sheet["properties"] for sheet in meta["sheets"]]
+        if any(sheet["title"] == "_telegram_relay" for sheet in sheets):
+            raise
+        if action == "linked":
+            return False
+        if action in ("peek", "take", "disconnect"):
+            return None
+        if action not in ("connect", "save"):
+            raise ValueError("Unknown relay action")
+        sheet_id = max((sheet["sheetId"] for sheet in sheets), default=0) + 1
+        first_row = ["connected", ""] if action == "connect" else ["", body]
+        # One operation: a conflict cannot leave an empty connection or
+        # overwrite a worksheet that another writer just created.
+        api.batchUpdate(spreadsheetId=sid, body={"requests": [
+            {"addSheet": {"properties": {"sheetId": sheet_id, "title": "_telegram_relay", "hidden": True}}},
+            {"updateCells": {"range": {"sheetId": sheet_id}, "fields": "userEnteredValue",
+                             "rows": [{"values": [{"userEnteredValue": {"stringValue": text}}
+                                                  for text in first_row]}]}},
+        ]}).execute()
+        return None
     linked, queued = ((rows[0] if rows else []) + ["", ""])[:2]
     if action == "linked":
         return linked == "connected"
