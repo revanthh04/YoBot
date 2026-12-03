@@ -144,6 +144,14 @@ When Sheets recovery is enabled, the owner workbook holds seven hidden recovery 
 
 ### Free voice replies
 
+Short voice recordings are decoded as 16 kHz WAV before transcription. If
+Gemini is unavailable, YoBot can recognize clips of up to 45 seconds on the
+host using a checksum-verified, quantized multilingual Whisper tiny model.
+The first fallback downloads about 31 MiB of model weights. Audio stays in
+memory during the local pass. An exact reply-status question can be answered
+immediately. For other locally recognized speech, YoBot shows the words so
+the sender can correct them before submitting a message or an action.
+
 YoBot uses `edge-tts` (Microsoft Edge online speech). No voice API key,
 subscription, or payment method is required. This community integration is not
 an official Azure API and availability is not guaranteed. There is no paid TTS
@@ -201,6 +209,14 @@ when she replies to a recognized prompt. Either participant can send
 `stop daily check-in`, `daily check-in status`, or `weekly check-in summary`.
 The summary counts recorded plans and evening reports over seven local dates.
 An absent report gives no evidence about whether the work was completed.
+
+The [scheduler check](.github/workflows/checkin-schedule.yml) starts shortly
+before the default 08:30 and 22:30 India-time slots. It requests the service’s
+public health endpoint and waits for the scheduler to complete a check in the
+due window. The public timestamp contains no recipient, reply, or delivery
+data. Use private check-in status for Telegram delivery receipts. GitHub can
+delay scheduled runs. A run that misses the window fails and records the gap.
+If you change the two check-in times, update the workflow schedule as well.
 
 In the owner’s private chat, “Did Aishwarya reply?” checks today’s saved
 check-ins and the latest incoming Telegram relay message. To ask a one-time

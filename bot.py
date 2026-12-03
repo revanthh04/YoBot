@@ -34,6 +34,7 @@ import weather_service
 import cricket_service
 import calc_service
 import voice_service
+import speech_input
 import calendar_service
 import gmail_service
 import reminders_service
@@ -120,6 +121,16 @@ async def send_rich_reply(update: Update, text: str):
         clean = re.sub(r'<[^>]+>', '', html_text)
         await update.message.reply_text(clean)
 
+last_checkin_tick = 0
+
+
+async def run_checkin_tick(context):
+    global last_checkin_tick
+    started = int(clock.time())
+    await checkin_service.tick(context)
+    last_checkin_tick = started
+
+
 # Public health, OAuth callback and Telegram webhook server
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -162,7 +173,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps({"status": "ok" if ready else "unavailable",
                                     "revision": os.getenv("RENDER_GIT_COMMIT", "local"),
-                                    "service": "YoBot AI Assistant", "storage": storage}).encode("utf-8"))
+                                    "service": "YoBot AI Assistant", "storage": storage,
+                                    "last_checkin_tick": last_checkin_tick}).encode("utf-8"))
 
     def do_HEAD(self):
         storage = sheets_store.health_status()
@@ -1013,17 +1025,40 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Voice Note Handler (Transcribe -> Reason -> Speak back)
 @restricted
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="record_voice")
-    
-    voice = update.message.voice or update.message.audio
-    file = await context.bot.get_file(voice.file_id)
-    
-    bio = io.BytesIO()
-    await file.download_to_memory(bio)
-    audio_data = bio.getvalue()
+    try:
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="record_voice")
+        voice = update.message.voice or update.message.audio
+        if (getattr(voice, "file_size", 0) or 0) > speech_input.MAX_INPUT_BYTES:
+            await update.message.reply_text("Please send a shorter voice note or type your message.")
+            return
+        file = await context.bot.get_file(voice.file_id)
+        bio = io.BytesIO()
+        await file.download_to_memory(bio)
+        audio_data = bio.getvalue()
+        if len(audio_data) > speech_input.MAX_INPUT_BYTES:
+            await update.message.reply_text("I couldn’t read this recording. Send a shorter voice note or type your message.")
+            return
+    except Exception as exc:
+        logger.warning("Voice download failed (%s)", type(exc).__name__)
+        await update.message.reply_text("I couldn’t download that recording. Resend it or send the message as text.")
+        return
 
     try:
-        transcript = await asyncio.to_thread(ai_agent.transcribe_audio, audio_data)
+        try:
+            transcript = await asyncio.to_thread(ai_agent.transcribe_audio, audio_data)
+        except speech_input.SpeechUnavailable:
+            import telegram_relay
+            transcript = await asyncio.to_thread(speech_input.local_transcript, audio_data)
+            original = getattr(update.message, "reply_to_message", None)
+            if (not original and config.is_admin(update.effective_user.id)
+                    and telegram_relay.is_reply_question(transcript)):
+                answer = await telegram_relay.owner_followup(update, context, transcript)
+                await update.message.reply_text(answer)
+            else:
+                instruction = ("Reply to the original prompt with the words you want to submit."
+                               if original else "Send the words as text, with any corrections, to continue.")
+                await update.message.reply_text(f"I heard “{transcript[:3500]}”.\n{instruction}")
+            return
         reply_text = await interpret_chat(update, context, transcript)
         if reply_text is None:
             if await checkin_service.handle(update, context, transcript):
@@ -1051,8 +1086,11 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         finally:
             if reply_audio and os.path.exists(reply_audio):
                 os.remove(reply_audio)
-    except Exception as e:
-        await update.message.reply_text(f"YoBot voice error: {e}")
+    except speech_input.SpeechUnavailable as exc:
+        await update.message.reply_text(str(exc) or "I couldn’t transcribe that recording. Please send text.")
+    except Exception as exc:
+        logger.warning("Voice workflow failed (%s)", type(exc).__name__)
+        await update.message.reply_text("I couldn’t verify the result of that voice request. Check its status before retrying.")
 
 # Photo Handler (Receipt parsing / Visual queries)
 @restricted
@@ -1149,7 +1187,7 @@ def main():
         job_queue.run_daily(scheduled_morning_briefing, time(hour=8, minute=0, tzinfo=tz))
         job_queue.run_daily(scheduled_evening_habits, time(hour=21, minute=0, tzinfo=tz))
         job_queue.run_repeating(check_reminders_job, interval=15, first=5, data={})
-        job_queue.run_repeating(checkin_service.tick, interval=60, first=30)
+        job_queue.run_repeating(run_checkin_tick, interval=60, first=30)
         job_queue.run_repeating(scheduled_sheets_sync_job, interval=1800, first=60)
         job_queue.run_repeating(recover_pending_save, interval=30, first=30, data={})
         logger.info("Daily proactive scheduled jobs & dynamic reminder engine registered.")

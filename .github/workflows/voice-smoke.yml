@@ -1,0 +1,41 @@
+name: Verify voice recovery on Linux
+on:
+  pull_request:
+    paths:
+      - 'speech_input.py'
+      - 'requirements.txt'
+      - '.github/workflows/voice-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic-voice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install the speech runtime and a synthetic voice
+        run: |
+          python -m pip install --only-binary=:all: $(grep -E '^(imageio-ffmpeg|pywhispercpp)==' requirements.txt)
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng
+      - name: Transcribe a synthetic Telegram-format voice note
+        run: |
+          espeak-ng -v en-us -s 145 -w "$RUNNER_TEMP/question.wav" 'Did she reply?'
+          python - <<'PY'
+          import os, resource, subprocess
+          from pathlib import Path
+          import imageio_ffmpeg, speech_input
+          wav = Path(os.environ["RUNNER_TEMP"]) / "question.wav"
+          ogg = subprocess.check_output([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error",
+              "-i", str(wav), "-c:a", "libopus", "-f", "ogg", "pipe:1"])
+          text = speech_input.local_transcript(ogg)
+          print("Synthetic transcript:", text)
+          print("Peak child RSS (KiB):", resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+          assert "reply" in text.lower(), "Expected a transcription of the synthetic question"
+          PY
