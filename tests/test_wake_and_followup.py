@@ -109,6 +109,117 @@ class TelegramRoutingTests(IsolatedTest):
             self.assertIn("It is Tuesday.", self.send("Which day follows Monday?", 41))
         self.model.assert_called_once()
 
+    def test_owner_checks_both_reply_channels_offline_without_writes(self):
+        with patch.object(assistant_state, "mutate", side_effect=AssertionError("Read only")):
+            answer = self.send("so did she replyed back", 91)
+        self.assertIn("no check-in reply", answer.lower())
+        self.assertIn("no incoming telegram message", answer.lower())
+        self.ctx.bot.send_message.assert_not_awaited()
+        self.model.assert_not_called()
+
+    def test_reply_lookup_labels_recorded_messages_and_excludes_outgoing_text(self):
+        uid, peer = config.ADMIN_USER_ID, telegram_relay.AISHWARYA
+        from datetime import datetime
+        today = datetime.now(config.get_tz()).date().isoformat()
+        assistant_state.set_value(uid, "checkin", {"recipient": peer,
+            "responses": {today + " morning": "Ready for class"}})
+        assistant_state.set_value(uid, "outbox", {
+            "a": {"sender": peer, "recipient": uid, "body": "At the library", "status": "sent"},
+            "b": {"sender": uid, "recipient": peer, "body": "Owner-only sample", "status": "sent"}})
+        answer = self.send("Has Aishwarya replied yet?", 92)
+        self.assertIn("Ready for class", answer)
+        self.assertIn("At the library", answer)
+        self.assertNotIn("Owner-only sample", answer)
+        self.assertNotIn("At the library", self.send("Has Aishwarya replied yet?", 93, OTHER))
+
+    def test_missing_checkin_reply_distinguishes_unsent_and_delivered_prompts(self):
+        from datetime import datetime
+        day = datetime.now(config.get_tz()).date().isoformat()
+        uid = config.ADMIN_USER_ID
+        workflow = {"recipient": telegram_relay.AISHWARYA, "status": "active",
+                    "responses": {}, "deliveries": {}}
+        assistant_state.set_value(uid, "checkin", workflow)
+        self.assertIn("no prompt", self.send("Did she reply?", 81).lower())
+        workflow["deliveries"][day + " evening"] = {"status": "sent", "message_id": 35}
+        assistant_state.set_value(uid, "checkin", workflow)
+        self.assertIn("evening prompt was sent", self.send("Did she reply?", 82).lower())
+        self.ctx.bot.send_message.assert_not_awaited()
+
+    def test_pronoun_clarifies_and_named_day_question_sends_once(self):
+        self.stack.enter_context(patch.object(config, "ALLOWED_USER_IDS", [telegram_relay.AISHWARYA]))
+        with patch.object(telegram_relay, "connection", return_value=True):
+            clarification = self.send("ask her that what and all she did mroning till evning", 94)
+            self.assertIn("Ask Aishwarya:", clarification)
+            self.ctx.bot.send_message.assert_not_awaited()
+            self.assertFalse(assistant_state.get(config.ADMIN_USER_ID, "outbox"))
+            text = "ask aishwarya that waht she did from morning till evening ?"
+            self.ctx.bot.send_message.return_value = SimpleNamespace(message_id=400)
+            self.assertIn("Sent", self.send(text, 95))
+            self.send(text, 95)
+        self.ctx.bot.send_message.assert_awaited_once()
+        sent = self.ctx.bot.send_message.await_args.kwargs
+        self.assertEqual(sent["chat_id"], telegram_relay.AISHWARYA)
+        self.assertIn("What did you do from morning to evening?", sent["text"])
+        self.model.assert_not_called()
+
+    def test_explicit_telegram_question_uses_existing_queue_when_disconnected(self):
+        self.stack.enter_context(patch.object(config, "ALLOWED_USER_IDS", [telegram_relay.AISHWARYA]))
+        with patch.object(telegram_relay, "connection", return_value=False):
+            self.assertIn("waiting", self.send("Ask Aishwarya: Can we meet at 5?", 96))
+        rows = assistant_state.get(config.ADMIN_USER_ID, "outbox")
+        self.assertEqual([r["body"] for r in rows.values()], ["Can we meet at 5?"])
+        self.ctx.bot.send_message.assert_not_awaited()
+        self.model.assert_not_called()
+
+    def test_quoted_conditional_and_guest_questions_cannot_send(self):
+        for text in ('What happens if I say "Ask Aishwarya: Are you free?"',
+                     'Ask Aishwarya what she did from morning to evening only if I confirm',
+                     'Do not ask Aishwarya what she did from morning to evening'):
+            self.send(text, 97)
+        self.send("Ask Aishwarya: Are you available?", 98, OTHER)
+        self.assertFalse(assistant_state.get(config.ADMIN_USER_ID, "outbox"))
+        self.ctx.bot.send_message.assert_not_awaited()
+
+    def test_request_to_wait_does_not_send_even_if_model_returns_action(self):
+        self.stack.enter_context(patch.object(config, "ALLOWED_USER_IDS", [telegram_relay.AISHWARYA]))
+        self.model.side_effect = None
+        self.model.return_value = SimpleNamespace(text='{"route":"action"}')
+        with patch.object(telegram_relay, "connection", return_value=True):
+            for text in ("Ask Aishwarya: Are you free? Only if I confirm.",
+                         "Ask Aishwarya what she did from morning to evening, but do not send yet"):
+                self.send(text, 84)
+        self.ctx.bot.send_message.assert_not_awaited()
+        self.assertFalse(assistant_state.get(config.ADMIN_USER_ID, "outbox"))
+
+    def test_literal_question_keeps_punctuation_and_accepts_missing_question_mark(self):
+        self.stack.enter_context(patch.object(config, "ALLOWED_USER_IDS", [telegram_relay.AISHWARYA]))
+        self.ctx.bot.send_message.return_value = SimpleNamespace(message_id=700)
+        with patch.object(telegram_relay, "connection", return_value=True):
+            self.assertIn("Sent", self.send("Ask Aishwarya: Did you finish unit 2.5", 85))
+        self.assertIn("Did you finish unit 2.5", self.ctx.bot.send_message.await_args.kwargs["text"])
+        self.model.assert_not_called()
+
+    def test_duplicate_update_after_disconnect_reports_original_delivery(self):
+        self.stack.enter_context(patch.object(config, "ALLOWED_USER_IDS", [telegram_relay.AISHWARYA]))
+        self.ctx.bot.send_message.return_value = SimpleNamespace(message_id=701)
+        with patch.object(telegram_relay, "connection", side_effect=[True, False]):
+            self.send("Ask Aishwarya: Are you free?", 86)
+            again = self.send("Ask Aishwarya: Are you free?", 86)
+        self.assertIn("already sent", again.lower())
+        self.assertNotIn("waiting", again.lower())
+        self.ctx.bot.send_message.assert_awaited_once()
+
+    def test_gemini_diagnostic_logs_known_reason_without_private_details(self):
+        from google.genai import errors
+        self.model.side_effect = errors.ClientError(400, {"error": {"status": "INVALID_ARGUMENT",
+            "message": "private message", "details": [{"reason": "API_KEY_INVALID",
+            "metadata": {"key": "private credential"}}]}})
+        with self.assertLogs(ai_agent.logger, level="WARNING") as cap:
+            self.send("Which day follows Monday?", 99)
+        logs = " ".join(cap.output)
+        self.assertIn("API_KEY_INVALID", logs)
+        self.assertNotIn("private", logs)
+
 
 class FollowupTests(IsolatedTest):
     def test_time_reply_completes_only_originating_users_reminder(self):

@@ -934,6 +934,10 @@ async def interpret_chat(update, context, text):
         return f"Hi, {config.get_current_user_name()}! What’s on your mind?"
     if config.is_admin(update.effective_user.id) and checkin_service.is_explicit_schedule(text):
         return None
+    import telegram_relay
+    followup = await telegram_relay.owner_followup(update, context, text)
+    if followup is not None:
+        return followup
     return await asyncio.to_thread(ai_agent.route_chat, text, getattr(update, "update_id", None))
 
 

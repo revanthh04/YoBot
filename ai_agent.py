@@ -376,6 +376,28 @@ def rewrite_email_draft(draft: dict, tone: str) -> dict:
     )
     return json.loads(response.text)
 
+def _gemini_error_reason(exc):
+    # Google error messages and metadata may contain request text or credentials.
+    details = getattr(exc, "details", None)
+    error = details.get("error") if isinstance(details, dict) else None
+    if not isinstance(error, dict):
+        return "unknown"
+    reasons = {"API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED", "API_KEY_EXPIRED",
+               "API_KEY_IP_ADDRESS_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED",
+               "SERVICE_DISABLED", "BILLING_DISABLED", "RATE_LIMIT_EXCEEDED"}
+    items = error.get("details")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("reason"), str) and item["reason"] in reasons:
+                return item["reason"]
+    status = error.get("status")
+    if isinstance(status, str) and status in {"INVALID_ARGUMENT", "FAILED_PRECONDITION",
+            "PERMISSION_DENIED", "NOT_FOUND", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED",
+            "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED"}:
+        return status
+    return "unknown"
+
+
 def interpret_message(text):
     """Tool-free first pass for ordinary chat. Only explicit requests reach action handlers."""
     instructions = (
@@ -412,8 +434,9 @@ def interpret_message(text):
                     return reply
         except Exception as exc:
             code = getattr(exc, "code", None)
-            logger.warning("Message interpretation unavailable (%s, model=%s, status=%s)",
-                           type(exc).__name__, model, code if type(code) is int else "unknown")
+            logger.warning("Message interpretation unavailable (%s, model=%s, status=%s, reason=%s)",
+                           type(exc).__name__, model, code if type(code) is int else "unknown",
+                           _gemini_error_reason(exc))
     return ("Chat is temporarily unavailable. No action was taken. "
             "You can still use /remind or ask for daily check-in status.")
 

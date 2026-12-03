@@ -202,6 +202,13 @@ when she replies to a recognized prompt. Either participant can send
 The summary counts recorded plans and evening reports over seven local dates.
 An absent report gives no evidence about whether the work was completed.
 
+In the owner’s private chat, “Did Aishwarya reply?” checks today’s saved
+check-ins and the latest incoming Telegram relay message. To ask a one-time
+question, use “Ask Aishwarya: How was your day?” YoBot also understands a
+request to ask what she did from morning to evening. If you say “ask her,”
+YoBot asks you to name the recipient before sending. These text requests work
+when the conversation model is unavailable.
+
 Prompts have a 30-minute catch-up window. The active workflow keeps up to
 60 prompt records. Replacing a stopped schedule for the same pair retains
 these records and closes its old prompts to new replies. A delivery
