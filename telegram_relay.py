@@ -150,13 +150,17 @@ def recorded_reply_status():
     return "\n".join(lines)
 
 
+def is_reply_question(text):
+    return bool(re.fullmatch(r"(?:so[, ]+)?(?:did|has)\s+(?:she|aishwarya)\s+"
+                    r"(?:reply|replyed|replied|respond|responded)(?:\s+back)?"
+                    r"(?:\s+(?:to (?:the |her )?check-in|yet))?[?!.\s]*", text.strip(), re.I))
+
+
 async def owner_followup(update, context, text):
     if update.effective_user.id != config.ADMIN_USER_ID or update.effective_chat.type != "private":
         return None
     text = text.strip()
-    if re.fullmatch(r"(?:so[, ]+)?(?:did|has)\s+(?:she|aishwarya)\s+"
-                    r"(?:reply|replyed|replied|respond|responded)(?:\s+back)?"
-                    r"(?:\s+(?:to (?:the |her )?check-in|yet))?[?!.\s]*", text, re.I):
+    if is_reply_question(text):
         try:
             return await asyncio.to_thread(recorded_reply_status)
         except Exception:

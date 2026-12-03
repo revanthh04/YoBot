@@ -1,0 +1,45 @@
+name: Check daily scheduler
+on:
+  schedule:
+    # Start three minutes before the 08:30 and 22:30 Asia/Kolkata slots.
+    - cron: '57 2 * * *'
+    - cron: '57 16 * * *'
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  check-scheduler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Wait for the production scheduler to evaluate the due window
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        shell: bash
+        run: |
+          case "$SCHEDULE" in
+            "57 2 * * *")  due=$(date -u -d 'today 03:00' +%s) ;;
+            "57 16 * * *") due=$(date -u -d 'today 17:00' +%s) ;;
+            "")            due=$(date -u +%s) ;;
+            *)             exit 1 ;;
+          esac
+          until_time=$((due + 1800))
+          for attempt in {1..24}; do
+            now=$(date -u +%s)
+            if (( now < due - 240 || now >= until_time )); then
+              echo "Outside the scheduled catch-up window."
+              exit 1
+            fi
+            if response=$(curl --silent --show-error --fail --max-time 60 https://jarvis-bot-rhuk.onrender.com/); then
+              if jq -e --argjson due "$due" --argjson end "$until_time" '
+                .status == "ok" and (.last_checkin_tick | type) == "number" and
+                .last_checkin_tick >= $due and .last_checkin_tick < $end
+              ' <<< "$response" >/dev/null; then
+                echo "The production scheduler completed a check in this window."
+                exit 0
+              fi
+            fi
+            sleep 20
+          done
+          echo "No completed scheduler check was observed."
+          exit 1

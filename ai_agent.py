@@ -25,6 +25,7 @@ import cricket_service
 import calendar_service
 import gmail_service
 import reminders_service
+import speech_input
 import books_service
 import sheets_service
 import linkedin_service
@@ -592,6 +593,12 @@ def detect_audio_mime(data: bytes) -> str:
         return 'audio/mp3'
     elif data.startswith(b'RIFF') and b'WAVE' in data[:12]:
         return 'audio/wav'
+    if data[4:8] == b'ftyp':
+        return 'audio/mp4'
+    if data.startswith(b'fLaC'):
+        return 'audio/flac'
+    if data.startswith(bytes.fromhex("1a45dfa3")):
+        return 'audio/webm'
     return 'audio/ogg'
 
 def analyze_image(image_bytes: bytes, prompt: str = "Analyze this image and describe what you see.") -> str:
@@ -611,30 +618,38 @@ def analyze_image(image_bytes: bytes, prompt: str = "Analyze this image and desc
     return "Image analysis temporarily unavailable due to API rate limits."
 
 def analyze_audio(audio_bytes: bytes, prompt: str = "Listen to this audio voice note from the user and provide an intelligent, direct executive response.") -> str:
-    global current_model_idx
-    mime = detect_audio_mime(audio_bytes)
-    attempts = 0
-    while attempts < len(MODELS_POOL):
+    part = types.Part.from_bytes(data=audio_bytes, mime_type=detect_audio_mime(audio_bytes))
+    for model in dict.fromkeys([get_current_model_name(), *MODELS_POOL]):
         try:
-            m_name = get_current_model_name()
-            part = types.Part.from_bytes(data=audio_bytes, mime_type=mime)
-            res = genai_client.models.generate_content(model=m_name, contents=[prompt, part])
-            return clean_yobot_text(res.text)
-        except Exception as e:
-            current_model_idx = (current_model_idx + 1) % len(MODELS_POOL)
-            attempts += 1
-            continue
-    return "Voice processing temporarily unavailable due to API rate limits."
+            response = genai_client.models.generate_content(model=model, contents=[prompt, part])
+            text = clean_yobot_text(response.text)
+            if text:
+                return text
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            reason = _gemini_error_reason(exc)
+            logger.warning("Voice provider unavailable (model=%s, status=%s, reason=%s)",
+                           model, code if type(code) is int else "unknown", reason)
+            if reason in ("API_KEY_INVALID", "API_KEY_EXPIRED", "API_KEY_SERVICE_BLOCKED"):
+                break
+    raise speech_input.SpeechUnavailable()
+
 
 def transcribe_audio(audio_bytes: bytes) -> str:
-    transcript = analyze_audio(
-        audio_bytes,
-        "Transcribe the spoken words accurately. Return only the transcript. "
-        "Do not answer the speaker or claim to perform actions.",
+    # Telegram voice notes typically use Opus in Ogg. Short clips are sent as
+    # complete PCM WAV files; longer clips keep their original encoded audio.
+    if not audio_bytes or len(audio_bytes) > speech_input.MAX_INPUT_BYTES:
+        raise speech_input.SpeechUnavailable("Please send a shorter recording or type your message.")
+    try:
+        pcm = speech_input.short_pcm(audio_bytes)
+    except speech_input.SpeechUnavailable:
+        pcm = None
+    return analyze_audio(
+        speech_input.as_wav(pcm) if pcm is not None else audio_bytes,
+        "Transcribe the spoken words accurately in their original language. Return only the transcript. "
+        "Do not answer the speaker or perform actions.",
     )
-    if not transcript or transcript.startswith("Voice processing temporarily unavailable"):
-        raise RuntimeError("Could not transcribe this voice message. Please try again.")
-    return transcript
+
 
 def parse_receipt_image(image_bytes: bytes) -> dict:
     prompt = """Analyze this receipt or bill image. Extract the following JSON details:
