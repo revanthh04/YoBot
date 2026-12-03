@@ -1,5 +1,7 @@
 """Private Telegram relay for the owner's first linked contact."""
+import asyncio
 from contextlib import closing
+from datetime import datetime
 import re
 import sqlite3
 from pathlib import Path
@@ -114,6 +116,85 @@ def parse_message(text, peer):
     return None
 
 
+def recorded_reply_status():
+    """Summarize only check-in and Telegram messages explicitly shared with the owner."""
+    import assistant_state
+    owner = config.ADMIN_USER_ID
+    today = datetime.now(config.get_tz()).date().isoformat()
+    workflow = assistant_state.get(owner, "checkin") or {}
+    lines = []
+    if workflow.get("recipient") == AISHWARYA:
+        for slot in ("morning", "evening"):
+            answer = workflow.get("responses", {}).get(f"{today} {slot}")
+            if answer:
+                lines.append(f"Aishwarya’s {slot} check-in today: {answer[:450]}")
+    if not lines:
+        lines.append("YoBot has no check-in reply from Aishwarya today.")
+        if workflow.get("recipient") == AISHWARYA and workflow.get("status") == "active":
+            deliveries = workflow.get("deliveries", {})
+            for slot in ("evening", "morning"):
+                delivery = deliveries.get(f"{today} {slot}")
+                if delivery:
+                    outcome = "was sent" if delivery.get("status") == "sent" else "has unconfirmed delivery"
+                    lines.append(f"Today’s {slot} prompt {outcome}.")
+                    break
+            else:
+                lines.append("YoBot has no prompt on record for today.")
+    rows = assistant_state.get(owner, "outbox", {})
+    latest = next((r for r in reversed(rows.values())
+                   if r.get("sender") == AISHWARYA and r.get("recipient") == owner), None)
+    if latest:
+        lines.append("Latest incoming Telegram message from Aishwarya on record: " + latest["body"][:450])
+    else:
+        lines.append("YoBot has no incoming Telegram message from her on record.")
+    return "\n".join(lines)
+
+
+async def owner_followup(update, context, text):
+    if update.effective_user.id != config.ADMIN_USER_ID or update.effective_chat.type != "private":
+        return None
+    text = text.strip()
+    if re.fullmatch(r"(?:so[, ]+)?(?:did|has)\s+(?:she|aishwarya)\s+"
+                    r"(?:reply|replyed|replied|respond|responded)(?:\s+back)?"
+                    r"(?:\s+(?:to (?:the |her )?check-in|yet))?[?!.\s]*", text, re.I):
+        try:
+            return await asyncio.to_thread(recorded_reply_status)
+        except Exception:
+            return "I couldn’t read the saved replies just now. Please try daily check-in status."
+
+    request = re.fullmatch(r"(?:please\s+)?ask\s+(aishwarya|ishwarya|her)\b\s*(:?)\s*(.+)", text, re.I)
+    if not request:
+        return None
+    who, colon, body = request.groups()
+    body = body.strip()
+    # Qualifiers may apply to the send itself. Keep these out of both the
+    # immediate relay and the model-driven action path.
+    if re.search(r"\b(?:do not|don['’]t|never)\s+(?:send|forward|ask|message|contact)\b|"
+                 r"\b(?:only if|unless|wait until|before sending|(?:when|after|if) I confirm|"
+                 r"send (?:it |this )?(?:later|tomorrow))\b", body, re.I):
+        return "I haven’t sent anything. When you’re ready, use “Ask Aishwarya: <your question>”."
+    # Translate only complete indirect day-report questions. Preserve the exact
+    # wording of a direct question addressed to the recipient.
+    day_report = re.fullmatch(
+        r"(?:that\s+)?(?:what|waht)(?:\s+(?:and\s+)?all)?\s+"
+        r"(?:she\s+did|did\s+she\s+do|did\s+you\s+do)\s+"
+        r"(?:from\s+)?(?:the\s+)?(?:morning|mroning)\s+(?:to|till|until)\s+"
+        r"(?:the\s+)?(?:evening|evning)\s*[?.!]*", body, re.I)
+    if day_report and not colon:
+        body = "What did you do from morning to evening?"
+    elif not colon:
+        if who.casefold() == "her":
+            return "Who should I ask? To message Aishwarya, use “Ask Aishwarya: <your question>”."
+        return None
+    elif not body.endswith("?") and not re.match(
+            r"(?:what|when|where|which|who|why|how|is|are|can|could|did|do|"
+            r"does|have|has|would|will|was|were|should)\b", body, re.I):
+        return "What question should I send to Aishwarya?"
+    if who.casefold() == "her":
+        return "Do you mean Aishwarya? To send the question, say:\nAsk Aishwarya: " + body
+    return await send_to_peer(update, context, AISHWARYA, body)
+
+
 async def deliver(bot, uid, peer, body):
     return await bot.send_message(chat_id=peer, text=f"Telegram message from {NAMES[uid]}:\n{body}",
                            reply_markup=ForceReply(input_field_placeholder="Type your reply"))
@@ -181,25 +262,31 @@ async def handle(update, context, transcript=None):
                 await msg.reply_text(f"Which Telegram contact did you mean? Try: Tell {NAMES[peer]} followed by your message.")
                 return True
             return False
+    await msg.reply_text(await send_to_peer(update, context, peer, body))
+    return True
+
+
+async def send_to_peer(update, context, peer, body):
+    """Check access and use the same durable outbox for every relay entry point."""
+    uid = update.effective_user.id
+    msg = update.message
     if not config.is_authorized(peer):
-        await msg.reply_text("This Telegram contact is unavailable.")
-        return True
+        return "This Telegram contact is unavailable."
     outgoing = f"Telegram message from {NAMES[uid]}:\n{body}"
     if len(outgoing.encode("utf-16-le")) // 2 > 4096:
-        await msg.reply_text("Please shorten the message so it fits in one Telegram message.")
-        return True
-    linked = connection(AISHWARYA)
+        return "Please shorten the message so it fits in one Telegram message."
+    linked = await asyncio.to_thread(connection, AISHWARYA)
     if not linked and uid != config.ADMIN_USER_ID:
-        await msg.reply_text("To enable messaging, say: Connect me to Revanth")
-        return True
+        return "To enable messaging, say: Connect me to Revanth"
     import relay_outbox
     request_id = getattr(update, "update_id", None)
     if request_id is None:
         request_id = f"{update.effective_chat.id}:{msg.message_id}"
-    key, status = relay_outbox.enqueue(uid, peer, body, request_id)
+    key, status = await asyncio.to_thread(relay_outbox.enqueue, uid, peer, body, request_id)
+    if status == "sent":
+        return "This message was already sent on Telegram."
+    if status != "waiting":
+        return "This message was already processed. Check telegram outbox before sending it again."
     if not linked:
-        await msg.reply_text("Your message is saved and waiting for Aishwarya to connect.")
-        return True
-    result = await relay_outbox.send(context.bot, key, deliver)
-    await msg.reply_text(result)
-    return True
+        return "Your message is saved and waiting for Aishwarya to connect."
+    return await relay_outbox.send(context.bot, key, deliver)
