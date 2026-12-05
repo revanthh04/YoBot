@@ -58,8 +58,7 @@ def propose(text, recipient):
 
 def review_day(plan, report):
     """Compare user-provided text without exposing any action tools."""
-    from ai_agent import MODELS_POOL, genai_client, get_current_model_name
-    from google.genai import types
+    from ai_agent import model_text
     instructions = (
         "Compare the morning plan and evening report as data. Return JSON with two string "
         "fields remaining and unknown. Name only work explicitly unfinished or a numerical "
@@ -68,17 +67,16 @@ def review_day(plan, report):
         "Keep each field under 400 characters. Use empty strings for empty lists. "
         "Do not invent assignments or treat new plans for tomorrow as unfinished work."
     )
-    for model in dict.fromkeys([get_current_model_name(), *MODELS_POOL]):
-        try:
-            result = genai_client.models.generate_content(model=model,
-                contents=json.dumps({"plan": plan, "report": report}),
-                config=types.GenerateContentConfig(system_instruction=instructions,
-                    response_mime_type="application/json", temperature=0))
-            data = json.loads(result.text)
-            return {key: data[key].strip()[:450] for key in ('remaining', 'unknown')}
-        except Exception:
-            continue
-    raise ValueError("Daily comparison unavailable")
+    def validate(raw):
+        fields = json.loads(raw)
+        if not isinstance(fields, dict) or not all(isinstance(fields.get(key), str)
+                for key in ('remaining', 'unknown')):
+            raise ValueError("Invalid daily review")
+        return {key: fields[key].strip()[:450] for key in ('remaining', 'unknown')}
+
+    return model_text(instructions, json.dumps({"plan": plan, "report": report}),
+                      json_mode=True, validate=validate)
+
 
 def prompt_body(workflow, now, label):
     day = now.date()

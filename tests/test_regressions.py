@@ -27,7 +27,7 @@ for source in ROOT.glob("*.py"):
 sys.path.insert(0, SANDBOX.name)
 ENV = patch.dict(os.environ, {
     "YOBOT_DATA_DIR": SANDBOX.name,
-    "GOOGLE_TOKEN_JSON": "", "GOOGLE_SPREADSHEET_ID": "", "OPENAI_API_KEY": "",
+    "GOOGLE_TOKEN_JSON": "", "GOOGLE_SPREADSHEET_ID": "", "OPENAI_API_KEY": "", "XAI_API_KEY": "",
     "GEMINI_API_KEY": "offline-test-key", "TELEGRAM_BOT_TOKEN": "123:test",
     "ALLOWED_USER_IDS": "", "OPEN_ACCESS": "false", "USER_TIMEZONE": "Asia/Kolkata",
     "SHEETS_DURABLE_STORAGE": "false",
@@ -54,6 +54,8 @@ class IsolatedTest(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        import provider_router
+        self.stack.enter_context(patch.object(provider_router, "_state", provider_router._Health()))
         self.stack.enter_context(patch.object(sheets_service, "trigger_background_sync"))
         # A mistaken live call fails the test instead of contacting an account.
         for target in ("requests.sessions.Session.request", "httpx.Client.send",
@@ -414,8 +416,7 @@ class RoutingAndJobsTests(IsolatedTest):
         self.assertIn("₹600.00", ai_agent.query_agent("expenses on food ?"))
 
     def test_personal_memory_and_followups_use_tools(self):
-        with patch.object(ai_agent, "openai_client", Mock()), \
-             patch.object(ai_agent, "query_openai", return_value="unguarded") as chat, \
+        with patch.object(ai_agent, "model_text", return_value="unguarded") as chat, \
              patch.object(ai_agent, "query_gemini_agent", return_value="grounded"):
             for prompt in ("Remember my locker number is 17", "What did I save?", "Yes, do that", "What do I have tomorrow?"):
                 self.assertEqual(ai_agent.query_agent(prompt), "grounded")
@@ -489,10 +490,12 @@ class PersonalRecordTests(IsolatedTest):
 
     def test_receipt_needs_a_readable_amount_before_saving(self):
         for parsed in ({'description': 'Lunch'}, {'amount': 'unknown'}, {'amount': 'Infinity'}):
-            with self.subTest(parsed=parsed), patch.object(ai_agent, 'analyze_image', return_value=json.dumps(parsed)):
+            with self.subTest(parsed=parsed), patch.object(ai_agent.genai_client.models, 'generate_content',
+                    return_value=SimpleNamespace(text=json.dumps(parsed))):
                 self.assertFalse(ai_agent.parse_receipt_image(b'fixture')['success'])
         self.assertEqual(SERVICES['expenses'].get_recent_expenses(), [])
-        with patch.object(ai_agent, 'analyze_image', return_value='{"amount": 250.5, "description": "Lunch"}'):
+        with patch.object(ai_agent.genai_client.models, 'generate_content',
+                return_value=SimpleNamespace(text='{"amount": 250.5, "description": "Lunch"}')):
             self.assertTrue(ai_agent.parse_receipt_image(b'fixture')['success'])
         self.assertEqual(SERVICES['expenses'].get_recent_expenses()[0]['amount'], 250.5)
 

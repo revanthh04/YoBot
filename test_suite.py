@@ -35,7 +35,8 @@ def run_test(num, name, fn):
 def test_config():
     import config
     assert config.TELEGRAM_BOT_TOKEN, "TELEGRAM_BOT_TOKEN is missing"
-    assert config.GEMINI_API_KEY, "GEMINI_API_KEY is missing"
+    import provider_router
+    assert any(os.getenv(k) for k in provider_router.KEY.values()), "Configure an AI provider key"
     assert config.ALLOWED_USER_IDS, "ALLOWED_USER_IDS is empty"
     assert config.is_authorized(config.ALLOWED_USER_IDS[0]), "Authorization failed"
 

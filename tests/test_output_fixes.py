@@ -43,13 +43,15 @@ class OutputFixTests(IsolatedTest):
             self.assertIn("America/Los_Angeles", ai_agent.route_chat("What time is it?", 92))
 
     def test_image_failure_is_classified_without_exposing_secrets(self):
+        import provider_router
         class Failure(Exception):
             def __init__(self, code):
                 super().__init__("private-token-here")
                 self.code = code
 
         for code, expected in ((401, "credentials"), (429, "rate limit"), (503, "temporarily"), (404, "model")):
-            with self.subTest(code=code), patch.object(ai_agent.genai_client.models, "generate_content",
+            with self.subTest(code=code), patch.object(provider_router, "_state", provider_router._Health()), patch.object(
+                    ai_agent.genai_client.models, "generate_content",
                     side_effect=Failure(code)):
                 response = ai_agent.analyze_image(b"fixture")
                 self.assertIn(expected, response.lower())

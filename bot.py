@@ -24,6 +24,8 @@ from telegram.ext import (
 
 import config
 import ai_agent
+import provider_router
+import assistant_state
 import checkin_service
 import device_service
 import notes_service
@@ -254,6 +256,62 @@ async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 @restricted
+@admin_only
+async def cmd_models(update, context):
+    args = [arg.casefold() for arg in context.args]
+    if args == ["test"]:
+        def gemini(model):
+            return ai_agent.genai_client.models.generate_content(model=model, contents="Reply OK.").text
+        status = await asyncio.to_thread(provider_router.probe, gemini)
+    elif not args:
+        status = provider_router.status_text()
+    else:
+        await update.message.reply_text("Use /models for status or /models test to check each configured provider.")
+        return
+    await update.message.reply_text(status)
+
+
+async def notify_model_issues(context):
+    # Use an owner-scoped receipt so sleeping free instances don't announce the same
+    # missing key on every cold start. Preserve pending notices across send failures.
+    notice = provider_router.take_alert() or context.bot_data.get("pending_provider_notice")
+    if not notice:
+        return
+    context.bot_data["pending_provider_notice"] = notice
+    try:
+        prior = await asyncio.to_thread(assistant_state.get, config.ADMIN_USER_ID, "provider_notice", "")
+        if notice != prior:
+            await context.bot.send_message(chat_id=config.ADMIN_USER_ID,
+                text="YoBot AI provider update\n" + notice + "\nUse /models for all providers.")
+            await asyncio.to_thread(assistant_state.set_value, config.ADMIN_USER_ID, "provider_notice", notice)
+        context.bot_data.pop("pending_provider_notice", None)
+    except Exception as exc:
+        logger.warning("Owner provider notice pending (%s)", type(exc).__name__)
+
+
+@restricted
+@admin_only
+async def cmd_manager(update, context):
+    await update.message.reply_text(await asyncio.to_thread(manager_status))
+
+
+def manager_status():
+    storage = sheets_store.health_status()
+    if storage.get("enabled"):
+        storage_line = ("Owner records synced to Google Sheets." if storage.get("ready") and not storage.get("pending")
+                        else "Owner storage recovery or synchronization is pending.")
+    else:
+        storage_line = "Owner storage uses the configured local data directory."
+    if last_checkin_tick:
+        age = max(0, int(clock.time()) - last_checkin_tick)
+        scheduler = f"The last completed check-in scheduler pass was {age} seconds ago."
+    else:
+        scheduler = "Awaiting the first completed check-in scheduler pass."
+    return "\n".join(["YoBot operations", storage_line, scheduler, "Use /remind history for delivery records.",
+                      "Use /models to see provider availability."])
+
+
+@restricted
 async def cmd_google(update: Update, context: ContextTypes.DEFAULT_TYPE):
     command = update.message.text.split()[0].split("@")[0].lower()
     try:
@@ -294,13 +352,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if config.is_admin(user_id):
         welcome_text = (
             "🤖 **YoBot Executive AI Assistant Online**\n\n"
-            "Welcome back, Revanth Sir! All master subsystems are operational.\n\n"
+            "Welcome back, Revanth Sir.\n\n"
             "**Master Workstation Commands:**\n"
             "• `/device` or `/pc` — Workstation telemetry (CPU, RAM, Battery)\n"
             "• `/screenshot` — Capture live desktop screen\n"
             "• `/lock` — Lock computer workstation\n"
             "• `/volume [action]` — PC Volume control (mute, up, down)\n"
             "• `/clipboard [text]` — View or set PC clipboard\n"
+            "• `/models` — AI provider status and key guidance\n"
+            "• `/manager` — Storage and scheduling diagnostics\n"
             "• `/vault` — Data Guardian database backup & integrity status\n\n"
             "**Personal Assistant Commands:**\n"
             "• `/forgetchat` — Clear recent AI conversation memory\n"
@@ -990,6 +1050,10 @@ async def interpret_chat(update, context, text):
     if config.is_admin(update.effective_user.id) and checkin_service.is_explicit_schedule(text):
         return None
     import telegram_relay
+    if config.is_admin(update.effective_user.id) and re.fullmatch(
+        r"(?:my |the )?reminder system (?:is not|isn't) working[.!?]*|(?:yobot |manager )status[.!?]*", text.strip(), re.I
+    ):
+        return await asyncio.to_thread(manager_status)
     followup = await telegram_relay.owner_followup(update, context, text)
     if followup is not None:
         return followup
@@ -1164,7 +1228,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     caption = update.message.caption or ""
     if "receipt" in caption.lower() or "bill" in caption.lower() or "expense" in caption.lower():
-        res = await asyncio.to_thread(ai_agent.parse_receipt_image, photo_bytes)
+        res = await asyncio.to_thread(ai_agent.parse_receipt_image, photo_bytes, update.update_id)
         await send_rich_reply(update, res.get("message", "Processed receipt."))
     else:
         query = caption if caption else "Analyze this image and describe what it contains."
@@ -1206,6 +1270,8 @@ def main():
 
     # Commands
     app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("models", cmd_models))
+    app.add_handler(CommandHandler("manager", cmd_manager))
     app.add_handler(CommandHandler("forgetchat", cmd_forgetchat))
     app.add_handler(CommandHandler(["connectgoogle", "confirmgoogle", "disconnectgoogle", "googlestatus"], cmd_google))
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
@@ -1246,6 +1312,7 @@ def main():
         job_queue.run_daily(scheduled_evening_habits, time(hour=21, minute=0, tzinfo=tz))
         job_queue.run_repeating(check_reminders_job, interval=15, first=5, data={})
         job_queue.run_repeating(run_checkin_tick, interval=60, first=30)
+        job_queue.run_repeating(notify_model_issues, interval=60, first=15)
         job_queue.run_repeating(scheduled_sheets_sync_job, interval=1800, first=60)
         job_queue.run_repeating(recover_pending_save, interval=30, first=30, data={})
         logger.info("Daily proactive scheduled jobs & dynamic reminder engine registered.")
