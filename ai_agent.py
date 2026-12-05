@@ -418,7 +418,8 @@ def route_chat(text, update_id):
         now = datetime.now(tz)
         value = now.strftime("%A, %d %B %Y" if date_query else "%I:%M %p")
         return f"{value} ({tz.zone})."
-    new_request = (reminders_service.explicit_relative_request(text) is not None
+    new_request = (reminders_service.explicit_clock_request(text) is not None
+                   or reminders_service.explicit_relative_request(text) is not None
                    or reminders_service.is_unscheduled_request(text))
     cancel = reminders_service.is_draft_cancel(text)
     if not (new_request or cancel or reminders_service.reply_time(text)):
