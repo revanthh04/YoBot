@@ -69,6 +69,28 @@ def explicit_relative_request(text):
     return (subject, minutes) if minutes is not None else None
 
 
+def explicit_clock_request(text):
+    match = re.fullmatch(
+        r"(?:please\s+)?remind me (?:(tomorrow) )?to (.{1,180}?)(?: at (\d{1,2}(?:\s*:\s*\d{2})?\s*(?:am|pm)|\d{1,2}\s*:\s*\d{2}))?[.!]?",
+        text.strip(), re.I)
+    if not match:
+        return None
+    day, subject, clock_text = match.groups()
+    if not (day or clock_text) or not is_unscheduled_request("remind me to " + subject):
+        return None
+    return subject, bool(day), re.sub(r"\s*:\s*", ":", clock_text).strip() if clock_text else None
+
+
+def dated_clock(date, value):
+    for fmt in ("%I:%M %p", "%I %p", "%H:%M"):
+        try:
+            clock = datetime.strptime(re.sub(r"\s*(am|pm)$", r" \1", value, flags=re.I), fmt)
+            return f"{date} {clock:%H:%M}"
+        except ValueError:
+            continue
+    return None
+
+
 def reply_time(text):
     text = text.strip().casefold()
     minutes = relative_minutes(text.rstrip(".!"))
@@ -102,6 +124,17 @@ def has_pending_reminder():
 
 def conversational_reminder(text, new_request):
     """Hold an unscheduled request until the same user supplies a time."""
+    appointment = explicit_clock_request(text) if new_request else None
+    date = None
+    if appointment:
+        subject, tomorrow, value = appointment
+        if tomorrow:
+            date = (datetime.now(config.get_tz()).date() + timedelta(days=1)).isoformat()
+        if value:
+            when = dated_clock(date, value) if date else value
+            if not when:
+                return "Please give me a valid clock time. No reminder was created."
+            return create_reminder(message=subject, time_str=when)["status"]
     explicit = explicit_relative_request(text) if new_request else None
     if explicit is not None:
         subject, minutes = explicit
@@ -122,10 +155,10 @@ def conversational_reminder(text, new_request):
         if new_request:
             _unfinished.pop(uid, None)
             assistant_state.set_value(uid, "pending_reminder", None)
-            result = create_reminder(message=text)
+            result = {} if appointment else create_reminder(message=text)
             if "id" in result:
                 return result["status"]
-            pending = (time.time() + 600, _clean_reminder_message(text))
+            pending = (time.time() + 600, subject, date) if appointment else (time.time() + 600, _clean_reminder_message(text))
             assistant_state.set_value(uid, "pending_reminder", pending)
             _unfinished[uid] = pending
             return "What time should I remind you? Reply with a time like 5 pm, or cancel."
@@ -140,6 +173,12 @@ def conversational_reminder(text, new_request):
         assistant_state.set_value(uid, "pending_reminder", None)
         if is_draft_cancel(text):
             return "Reminder cancelled."
+        if len(pending) > 2 and pending[2]:
+            time_str = dated_clock(pending[2], time_str)
+            if not time_str:
+                assistant_state.set_value(uid, "pending_reminder", pending)
+                _unfinished[uid] = pending
+                return "What time on that date should I remind you? Reply with a time like 10 am."
         result = create_reminder(message=pending[1], time_str=time_str)
         if "id" not in result:
             # A rejected time wrote no reminder. Keep the original subject.

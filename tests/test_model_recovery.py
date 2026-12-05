@@ -3,34 +3,41 @@ from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import os
 import httpx
+import openai
+import provider_router
 from test_regressions import IsolatedTest, ai_agent
 
 
 class ModelRecoveryTests(IsolatedTest):
     def setUp(self):
         super().setUp()
-        self.client = self.stack.enter_context(patch.object(ai_agent, "openai_client", Mock()))
-        self.stack.enter_context(patch.object(ai_agent, "_openai_retry_at", 0))
-        self.clock = self.stack.enter_context(patch.object(ai_agent, "monotonic"))
+        self.client = Mock()
+        self.stack.enter_context(patch.object(provider_router, "_client", return_value=self.client))
+        self.stack.enter_context(patch.dict(os.environ, {"OPENAI_API_KEY": "unit-test", "GEMINI_MODELS": "test"}))
+        self.clock = self.stack.enter_context(patch.object(provider_router, "monotonic"))
         self.clock.return_value = 1000
         self.complete = self.client.chat.completions.create
-        self.response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Ready"))])
+        self.response = SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="Ready"))])
 
     def rate_limit(self, code, headers=None):
         response = httpx.Response(429, headers=headers, request=httpx.Request("POST", "https://example.invalid"))
-        return ai_agent.openai.RateLimitError("429 confidential error detail", response=response,
+        return openai.RateLimitError("429 confidential error detail", response=response,
                                                body={"code": code})
 
     def test_temporary_limit_falls_back_and_recovers_after_retry_after(self):
         self.complete.side_effect = [self.rate_limit("rate_limit_exceeded", {"retry-after": "8"}), self.response]
-        with patch.object(ai_agent, "query_gemini_agent", return_value="Fallback") as fallback:
-            self.assertEqual(ai_agent.query_agent("practice english"), "Fallback")
+        with patch.object(ai_agent.genai_client.models, "generate_content",
+                          return_value=SimpleNamespace(text="Fallback")) as fallback:
+            def ask():
+                return ai_agent.model_text("Answer directly.", "practice english", providers=("openai", "gemini"))
+            self.assertEqual(ask(), "Fallback")
             self.clock.return_value += 7
-            self.assertEqual(ai_agent.query_agent("practice english"), "Fallback")
+            self.assertEqual(ask(), "Fallback")
             self.assertEqual(self.complete.call_count, 1)
             self.clock.return_value += 1
-            self.assertEqual(ai_agent.query_agent("practice english"), "Ready")
+            self.assertEqual(ask(), "Ready")
             self.assertEqual(fallback.call_count, 2)
 
     def test_quota_error_backs_off_and_later_recovers_without_restart(self):

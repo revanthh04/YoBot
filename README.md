@@ -6,7 +6,7 @@
 [![OpenAI](https://img.shields.io/badge/AI-OpenAI%20GPT--4o--mini-412991?style=for-the-badge&logo=openai&logoColor=white)](https://openai.com/)
 [![Render](https://img.shields.io/badge/Deployed%20on-Render-46E3B7?style=for-the-badge&logo=render&logoColor=white)](https://jarvis-bot-rhuk.onrender.com/)
 
-An asynchronous, cloud-native Telegram AI personal assistant built in Python. Powered by a dual-brain architecture (**OpenAI GPT-4o-mini** and a multi-tier **Google Gemini failover pool**), YoBot functions as a full-featured second brain for managing expenses, reading progress, recurring reminders, tasks, and daily habits with autonomous function calling.
+YoBot is a Python Telegram assistant for tasks, expenses, reading, reminders and daily check-ins. It can use Google Gemini, OpenAI and xAI Grok for model-assisted requests.
 
 👉 **Live Telegram Bot:** [https://telegram.me/Revu04_bot](https://telegram.me/Revu04_bot) *(or search `@Revu04_bot` on Telegram)*  
 🌐 **Web Client Alternative:** [https://web.telegram.org/k/#@Revu04_bot](https://web.telegram.org/k/#@Revu04_bot)
@@ -15,7 +15,7 @@ An asynchronous, cloud-native Telegram AI personal assistant built in Python. Po
 
 ## 🌟 Key Features
 
-- **🧠 Dual-Brain AI Orchestration:** Automatically routes conversational coaching to OpenAI and seamless failover to Gemini flash models with dynamic tool execution.
+- **AI provider fallback** tries another configured provider when a model fails. A request-scoped manager delegates tool calls to the services available to that Telegram user.
 - **⏰ Smart Recurring Reminders:** Natural-language interval detection (`"every 20 mins"`, `"every hour"`, `"daily"`) with 12-hour AM/PM smart resolution and automated background rescheduling.
 - **💰 Expense & Financial Ledger:** Tracks spendings, calculates monthly totals, groups by category, and normalizes natural-language dates.
 - **📚 Book Reading Tracker:** Logs current reading progress, pages read, completion status, and personal reading notes.
@@ -31,10 +31,10 @@ An asynchronous, cloud-native Telegram AI personal assistant built in Python. Po
 
 - **Language:** Python 3.13 (Asyncio)
 - **Bot Framework:** `python-telegram-bot` (v20+ with JobQueue)
-- **AI Models:** Google Gemini (`gemini-2.5-flash`, `gemini-3.7-flash`), OpenAI `gpt-4o-mini`
+- **AI Models:** Google Gemini, OpenAI and xAI Grok with capability-specific model selection
 - **Database:** SQLite3 (partitioned per user) with JSON vault backup
 - **Audio & TTS:** Microsoft Edge Neural TTS (`edge-tts`)
-- **Hosting:** Render Cloud Web Service with automated keep-alive heartbeat
+- **Hosting:** Render web service with Telegram webhooks and scheduled delivery checks
 
 ---
 
@@ -84,6 +84,7 @@ Simply open [@Revu04_bot](https://t.me/Revu04_bot) on Telegram and start chattin
    TELEGRAM_BOT_TOKEN="your_telegram_bot_token"
    GEMINI_API_KEY="your_gemini_api_key"
    OPENAI_API_KEY="your_openai_api_key"
+   XAI_API_KEY="your_xai_api_key"
    ALLOWED_USER_IDS="your_telegram_user_id"
    TIMEZONE="Asia/Kolkata"
    PORT=8080
@@ -100,6 +101,16 @@ Simply open [@Revu04_bot](https://t.me/Revu04_bot) on Telegram and start chattin
    ```
 
 ---
+
+## AI providers and operations
+
+Set the keys for the providers you use in the YoBot service’s Render Environment settings. The bot reads `GEMINI_API_KEY`, `OPENAI_API_KEY` and `XAI_API_KEY`. Each configured fallback receives the input needed for the request, which can include recent conversation, images, audio or tool results. Provider account limits and charges apply independently.
+
+In your private owner chat, send `/models` to see key presence and observed errors. Send `/models test` to send a short synthetic text request to each configured provider. YoBot also sends private notices when it detects provider problems. To replace a rejected key, create or select a key in the relevant provider dashboard, update the matching Render environment variable, then run the test after deployment. [Google AI Studio](https://aistudio.google.com/apikey) · [OpenAI API keys](https://platform.openai.com/api-keys) · [xAI Console](https://console.x.ai/)
+
+To add another model from a supported provider, set a comma-separated `GEMINI_MODELS`, `OPENAI_MODELS` or `XAI_MODELS` list. Capability-specific lists take precedence, for example `OPENAI_AUDIO_MODELS` or `XAI_TOOLS_MODELS`. Audio transcription uses its own model defaults. The router tries one model from each available provider before additional models and respects cooldowns for authentication and quota failures.
+
+The action manager selects specialist functions from the current user’s permitted services. It keeps a per-request record of tool results and limits execution to ten steps. A failed provider can be replaced during lookups. After a write starts, the manager reports available receipts and stops if the outcome becomes uncertain. Use `/manager` for owner storage and scheduler diagnostics. On free Render, scheduled jobs can run late or be missed while the instance sleeps. Google Sheets restores owner records and shared check-ins. Guest-local data requires a persistent storage configuration to survive a replacement.
 
 ## 🧪 Testing & Verification
 
@@ -145,7 +156,7 @@ When Sheets recovery is enabled, the owner workbook holds seven hidden recovery 
 ### Free voice replies
 
 Short voice recordings are decoded as 16 kHz WAV before transcription. If
-Gemini is unavailable, YoBot can recognize clips of up to 45 seconds on the
+cloud transcription is unavailable, YoBot can recognize clips of up to 45 seconds on the
 host using a checksum-verified, quantized multilingual Whisper tiny model.
 The first fallback downloads about 31 MiB of model weights. Audio stays in
 memory during the local pass. An exact reply-status question can be answered
