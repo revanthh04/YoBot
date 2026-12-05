@@ -461,7 +461,7 @@ class RoutingAndJobsTests(IsolatedTest):
             return "Briefing"
         ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
         with patch.object(ai_agent, "query_agent", side_effect=reply), \
-             patch.object(bot.weather_service, "get_weather", return_value={}), \
+             patch.object(bot.weather_service, "get_weather", return_value={"condition": "Cloudy", "temp_c": "20°C"}), \
              patch.object(SERVICES["tasks"], "list_tasks", side_effect=lambda **kw: seen.append(config.get_current_user_id()) or []):
             asyncio.run(bot.send_briefing_to_user(ctx, OTHER))
         self.assertEqual(seen, [OTHER, OTHER])

@@ -249,3 +249,7 @@ runs dependency-free behaviour checks. Run the complete existing `python test_su
 after installing requirements before deployment. Never use `--live` for offline QA.
 
 Deployment prerequisite: set `GOOGLE_SPREADSHEET_ID` in Render to the existing recovery workbook before deploying this cleanup. Runtime `sheets_config.json` is no longer distributed with the source. See [the release notes](ROADMAP.md) for test coverage and recovery checks.
+
+### Briefing location
+
+Set `BRIEFING_CITY` (default: Bengaluru) for scheduled briefings. Use `/briefing Mysuru` to override the city for just that request. This does not change anyone's saved profile or timezone.

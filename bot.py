@@ -35,6 +35,8 @@ import cricket_service
 import calc_service
 import voice_service
 import speech_input
+import request_progress
+from localized_commands import parse_localized_command
 import calendar_service
 import gmail_service
 import reminders_service
@@ -138,7 +140,17 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(telegram_webhook.receive(self))
         self.end_headers()
 
+    def _send_liveness(self, *, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if body:
+            self.wfile.write(b'{"status":"alive"}')
+
     def do_GET(self):
+        if urlsplit(self.path).path == "/livez":
+            return self._send_liveness(body=True)
         from public_pages import html_page
         page = html_page(urlsplit(self.path).path)
         if page is not None:
@@ -177,6 +189,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                                     "last_checkin_tick": last_checkin_tick}).encode("utf-8"))
 
     def do_HEAD(self):
+        if urlsplit(self.path).path == "/livez":
+            return self._send_liveness(body=False)
         storage = sheets_store.health_status()
         ready = not storage.get("enabled") or storage.get("ready", False)
         self.send_response(200 if ready else 503)
@@ -543,20 +557,25 @@ async def cmd_linkedin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         res = await asyncio.to_thread(linkedin_service.post_to_linkedin, text_to_post)
     await send_rich_reply(update, res)
 
+def _active_reminders_text():
+    active = reminders_service.list_active_reminders()
+    if not active:
+        return "⏰ No active reminders. Use /remind history to check past or paused deliveries.\n\nSet one by saying: *'Remind me every 20 mins to drink water'* or use:\n• `/remind 15 Call client` (one-time)\n• `/remind every 20 Drink water` (recurring)\n• `/remind stop water` (to stop)"
+    else:
+        lines = ["⏰ **Active Scheduled Reminders:**"]
+        for r in active:
+            rec_badge = f" *(Repeats every {r['repeat_interval_minutes']} mins)*" if r.get('is_recurring') else ""
+            lines.append(f"• **[#{r['id']}] {r['message']}**\n  Next: {r['remind_at']}{rec_badge}")
+        lines.append("\nUse /remind history to check past or paused deliveries.\n_Tip: Tell YoBot 'stop <reminder>' or use `/remind stop <name>` to cancel._")
+        return "\n".join(lines)
+
+
 @restricted
 async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if not args:
-        active = reminders_service.list_active_reminders()
-        if not active:
-            await send_rich_reply(update, "⏰ No active reminders. Use /remind history to check past or paused deliveries.\n\nSet one by saying: *'Remind me every 20 mins to drink water'* or use:\n• `/remind 15 Call client` (one-time)\n• `/remind every 20 Drink water` (recurring)\n• `/remind stop water` (to stop)")
-        else:
-            lines = ["⏰ **Active Scheduled Reminders:**"]
-            for r in active:
-                rec_badge = f" *(Repeats every {r['repeat_interval_minutes']} mins)*" if r.get('is_recurring') else ""
-                lines.append(f"• **[#{r['id']}] {r['message']}**\n  Next: {r['remind_at']}{rec_badge}")
-            lines.append("\nUse /remind history to check past or paused deliveries.\n_Tip: Tell YoBot 'stop <reminder>' or use `/remind stop <name>` to cancel._")
-            await send_rich_reply(update, "\n".join(lines))
+        content = await asyncio.to_thread(_active_reminders_text)
+        await send_rich_reply(update, content)
         return
 
     sub = args[0].lower()
@@ -826,21 +845,35 @@ async def cmd_speak(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted
 async def cmd_briefing(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await send_briefing_to_user(context, update.effective_user.id)
+    city = " ".join(getattr(context, "args", []) or []).strip()
+    await send_briefing_to_user(context, update.effective_user.id, city or None)
 
-async def send_briefing_to_user(context: ContextTypes.DEFAULT_TYPE, user_id: int):
+async def send_briefing_to_user(context: ContextTypes.DEFAULT_TYPE, user_id: int, city: str | None = None):
     with config.user_context(user_id, "Revanth Sir" if config.is_admin(user_id) else "User"):
-        await _send_briefing(context, user_id)
+        await _send_briefing(context, user_id, city)
 
-async def _send_briefing(context, user_id):
-    weather = await asyncio.to_thread(weather_service.get_weather, "Hyderabad")
-    w_line = f"🌤️ {weather.get('condition', 'Clear')} at {weather.get('temp_c', '')} in Hyderabad."
-    
+async def _send_briefing(context, user_id, city=None):
+    city = city or config.BRIEFING_CITY
+    try:
+        weather = await asyncio.to_thread(weather_service.get_weather, city)
+    except Exception:
+        logger.warning("Briefing weather lookup unavailable")
+        weather = None
+    valid = isinstance(weather, dict) and not weather.get("error")
+    condition = weather.get("condition") if valid else None
+    temp = weather.get("temp_c") if valid else None
+
     tasks = tasks_service.list_tasks(completed=False)
     task_str = f"You have {len(tasks)} pending tasks." if tasks else "No pending tasks."
 
-    briefing_prompt = f"Give a brief morning briefing to {config.get_current_user_name()}. Weather today: {w_line}. Tasks: {task_str}."
-    response = await asyncio.to_thread(ai_agent.query_agent, briefing_prompt)
+    if (isinstance(condition, str) and condition.strip() and isinstance(temp, str)
+            and re.fullmatch(r"-?\d{1,3}(?:\.\d+)?°C", temp.strip())):
+        w_line = f"🌤️ {condition.strip()} at {temp.strip()} in {city}."
+        briefing_prompt = f"Give a brief morning briefing to {config.get_current_user_name()}. Weather today: {w_line}. Tasks: {task_str}."
+        response = await asyncio.to_thread(ai_agent.query_agent, briefing_prompt)
+    else:
+        # Report the missing data directly rather than ask the model to fill it in.
+        response = f"Weather unavailable for {city}.\n\n{task_str}"
 
     try:
         html_msg = markdown_to_telegram_html(f"🌅 **Executive Morning Briefing**\n\n{response}")
@@ -938,6 +971,16 @@ async def interpret_chat(update, context, text):
         and (original.text or "").startswith(("YoBot daily check-in", "Telegram message from "))
     ):
         return None
+    localized = parse_localized_command(text)
+    if localized is not None:
+        if localized.kind == "reminder_list":
+            return await asyncio.to_thread(_active_reminders_text)
+        if localized.kind == "reminder_history":
+            return await asyncio.to_thread(reminders_service.describe_reminder_history)
+        # Only the allowlisted local routes get canonical commands. The authenticated
+        # reminder path still claims the update ID to prevent duplicate side effects.
+        return await asyncio.to_thread(ai_agent.route_chat, localized.canonical,
+                                       getattr(update, "update_id", None))
     if text.strip().casefold().rstrip(".!") in {"daily check-in status", "weekly check-in summary", "stop daily check-in",
             "accept daily check-in", "connect me to revanth", "disconnect from revanth", "telegram outbox"}:
         return None
@@ -959,6 +1002,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_msg:
         return
 
+    await request_progress.acknowledge_text(update, context)
     import telegram_relay
     try:
         answer = await interpret_chat(update, context, user_msg)
@@ -1018,19 +1062,29 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await cmd_backup(update, context)
                 return
 
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
     reply = await asyncio.to_thread(ai_agent.query_agent, user_msg, request_id=str(update.update_id))
     await send_rich_reply(update, reply)
+
+def _voice_reply_chunks(text, limit=4000):
+    while len(text) > limit:
+        split = max(text.rfind(" ", 0, limit + 1), text.rfind("\n", 0, limit + 1))
+        if split <= 0:
+            split = limit
+        yield text[:split]
+        text = text[split:].lstrip()
+    if text:
+        yield text
+
 
 # Voice Note Handler (Transcribe -> Reason -> Speak back)
 @restricted
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="record_voice")
         voice = update.message.voice or update.message.audio
         if (getattr(voice, "file_size", 0) or 0) > speech_input.MAX_INPUT_BYTES:
             await update.message.reply_text("Please send a shorter voice note or type your message.")
             return
+        await request_progress.acknowledge_voice(update, context)
         file = await context.bot.get_file(voice.file_id)
         bio = io.BytesIO()
         await file.download_to_memory(bio)
@@ -1068,21 +1122,25 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             reply_text = await asyncio.to_thread(ai_agent.query_agent, transcript, request_id=str(update.update_id))
         warning = sheets_store.warning_text()
-        if warning:
-            if warning not in reply_text:
-                reply_text = f"{reply_text}\n\n{warning}"
-            # Captions are truncated below; always make a pending save visible in text too.
-            await update.message.reply_text(warning)
-        
+        if warning and warning not in reply_text:
+            reply_text = f"{reply_text}\n\n{warning}"
+
+        # Keep long text and links readable even when the audio upload/TTS fails.
+        send_text = len(reply_text) > 200 or bool(warning)
+        if send_text:
+            for chunk in _voice_reply_chunks(reply_text):
+                await update.message.reply_text(chunk)
+
         reply_audio = None
         try:
             reply_audio = await voice_service.text_to_speech(reply_text)
             with open(reply_audio, "rb") as v_out:
-                await update.message.reply_voice(voice=v_out, caption=f"🗣️ {reply_text[:200]}")
+                caption = "🗣️ Voice reply" if send_text else f"🗣️ {reply_text}"
+                await update.message.reply_voice(voice=v_out, caption=caption)
         except Exception:
-            await update.message.reply_text("Voice is unavailable right now. Here is my reply:")
-            for start in range(0, len(reply_text), 4000):
-                await update.message.reply_text(reply_text[start:start + 4000])
+            if not send_text:
+                await update.message.reply_text("Voice is unavailable right now. Here is my reply:")
+                await update.message.reply_text(reply_text)
         finally:
             if reply_audio and os.path.exists(reply_audio):
                 os.remove(reply_audio)
