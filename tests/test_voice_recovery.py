@@ -74,6 +74,22 @@ class VoiceRecoveryTests(IsolatedTest):
             act.assert_not_called()
             context.bot.send_message.assert_not_awaited()
 
+    def test_voice_acknowledgment_precedes_download(self):
+        update, context = self.voice_update()
+
+        async def download_starts(_file_id):
+            update.message.reply_text.assert_awaited_once_with(
+                "I got your voice note. I’m transcribing it now."
+            )
+            return SimpleNamespace(download_to_memory=AsyncMock())
+
+        context.bot.get_file.side_effect = download_starts
+        with patch.object(ai_agent, "transcribe_audio", side_effect=speech_input.SpeechUnavailable()), \
+             patch.object(speech_input, "local_transcript", return_value="Remind me to pack"):
+            asyncio.run(bot.handle_voice(update, context))
+        context.bot.get_file.assert_awaited_once_with("test")
+        self.assertIn("Remind me to pack", update.message.reply_text.await_args.args[0])
+
     def test_download_failure_gives_a_safe_text_alternative(self):
         update, context = self.voice_update()
         context.bot.get_file.side_effect = RuntimeError("private error with token")

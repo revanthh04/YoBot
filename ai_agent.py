@@ -457,7 +457,19 @@ def route_chat(text, update_id):
     """Complete reminder drafts locally and interpret other chat without tools."""
     text = text.strip()
     request_id = str(update_id) if update_id is not None else None
-    new_request = reminders_service.is_unscheduled_request(text)
+    simple = text.lower().replace("’", "'").rstrip("?.!")
+    date_query = re.fullmatch(
+        r"(?:what(?: is|'s) (?:the|today's) date(?: today)?|what(?: is|'s) the day today|"
+        r"what day is it(?: today)?|what day is today|what is the current date|(?:the )?current date|today's date)", simple)
+    time_query = re.fullmatch(
+        r"(?:what time is it(?: now)?|what(?: is|'s) the (?:current )?time(?: now)?|(?:the )?current time)", simple)
+    if date_query or time_query:
+        tz = config.get_tz()
+        now = datetime.now(tz)
+        value = now.strftime("%A, %d %B %Y" if date_query else "%I:%M %p")
+        return f"{value} ({tz.zone})."
+    new_request = (reminders_service.explicit_relative_request(text) is not None
+                   or reminders_service.is_unscheduled_request(text))
     cancel = reminders_service.is_draft_cancel(text)
     if not (new_request or cancel or reminders_service.reply_time(text)):
         return interpret_message(text)
@@ -476,8 +488,8 @@ def route_chat(text, update_id):
         except Exception as exc:
             logger.warning("Reminder draft lookup failed (%s)", type(exc).__name__)
             return "I couldn't check your pending reminder. Use /remind to see your saved reminders."
-    if cancel and text.casefold() != "cancel":
-        return "No reminder is waiting for a time. Use /remind to see your saved reminders."
+    if (cancel and text.casefold() != "cancel") or reminders_service.relative_minutes(text.rstrip(".!")) is not None:
+        return "No reminder is waiting for a time. Tell me what to remind you about, or use /remind to see your saved reminders."
     return interpret_message(text)
 
 
@@ -601,21 +613,52 @@ def detect_audio_mime(data: bytes) -> str:
         return 'audio/webm'
     return 'audio/ogg'
 
+_IMAGE_ERRORS = {
+    "credentials": "Image analysis is unavailable because Gemini credentials or permissions need attention.",
+    "quota": "Image analysis is unavailable because Gemini reached a rate limit or quota.",
+    "model": "None of the configured Gemini models is available for image analysis.",
+    "input": "Gemini couldn't process this image. Try a clear JPEG or PNG.",
+    "empty": "Gemini returned no image analysis. Try a different image or caption.",
+    "temporary": "Image analysis is temporarily unavailable. Please try again later.",
+}
+
+
+def _image_error_kind(exc):
+    code = getattr(exc, "code", None)
+    reason = _gemini_error_reason(exc)
+    if code in (401, 403) or reason.startswith("API_KEY_") or reason in {
+            "UNAUTHENTICATED", "PERMISSION_DENIED", "SERVICE_DISABLED", "BILLING_DISABLED"}:
+        return "credentials"
+    if code == 429 or reason in {"RESOURCE_EXHAUSTED", "RATE_LIMIT_EXCEEDED"}:
+        return "quota"
+    if code == 404 or reason == "NOT_FOUND":
+        return "model"
+    if code in (400, 413, 415) or reason == "INVALID_ARGUMENT":
+        return "input"
+    return "temporary"
+
+
 def analyze_image(image_bytes: bytes, prompt: str = "Analyze this image and describe what you see.") -> str:
-    global current_model_idx
-    mime = detect_image_mime(image_bytes)
-    attempts = 0
-    while attempts < len(MODELS_POOL):
+    failures = set()
+    try:
+        part = types.Part.from_bytes(data=image_bytes, mime_type=detect_image_mime(image_bytes))
+    except (TypeError, ValueError):
+        return _IMAGE_ERRORS["input"]
+    for model in dict.fromkeys([get_current_model_name(), *MODELS_POOL]):
         try:
-            m_name = get_current_model_name()
-            part = types.Part.from_bytes(data=image_bytes, mime_type=mime)
-            res = genai_client.models.generate_content(model=m_name, contents=[prompt, part])
-            return clean_yobot_text(res.text)
-        except Exception as e:
-            current_model_idx = (current_model_idx + 1) % len(MODELS_POOL)
-            attempts += 1
-            continue
-    return "Image analysis temporarily unavailable due to API rate limits."
+            response = genai_client.models.generate_content(model=model, contents=[prompt, part])
+            reply = clean_yobot_text(response.text)
+            if reply:
+                return reply
+            failures.add("empty")
+        except Exception as exc:
+            kind = _image_error_kind(exc)
+            failures.add(kind)
+            logger.warning("Gemini image analysis failed (category=%s)", kind)
+            if kind == "credentials":
+                return _IMAGE_ERRORS[kind]
+    # Mixed failures don't support a single confident attribution.
+    return _IMAGE_ERRORS[next(iter(failures)) if len(failures) == 1 else "temporary"]
 
 def analyze_audio(audio_bytes: bytes, prompt: str = "Listen to this audio voice note from the user and provide an intelligent, direct executive response.") -> str:
     part = types.Part.from_bytes(data=audio_bytes, mime_type=detect_audio_mime(audio_bytes))
@@ -663,6 +706,8 @@ Respond ONLY with the JSON object.
 """
     try:
         raw_res = analyze_image(image_bytes, prompt)
+        if raw_res in _IMAGE_ERRORS.values():
+            return {"success": False, "message": raw_res + " No expense was logged."}
         match = re.search(r'\{.*\}', raw_res, re.DOTALL)
         if match:
             data = json.loads(match.group(0))

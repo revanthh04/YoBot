@@ -9,6 +9,7 @@ from reminder_status import PENDING, CLOSED, UNCERTAIN, REJECTED, RETRY_DUE, del
 import contextvars
 import time
 import threading
+import unicodedata
 
 _unfinished = {}
 _unfinished_lock = threading.RLock()
@@ -25,8 +26,54 @@ def is_unscheduled_request(text):
         subject[1], re.I)
 
 
+_SMALL_NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+_NUMBER = {word: index for index, word in enumerate(_SMALL_NUMBERS)}
+_NUMBER.update({ten: index * 10 for index, ten in enumerate(_TENS, 2)})
+_NUMBER.update({f"{ten} {unit}": index * 10 + digit
+                for index, ten in enumerate(_TENS, 2)
+                for digit, unit in enumerate(_SMALL_NUMBERS[1:10], 1)})
+_NUMBER.update({"a": 1, "an": 1})
+_RELATIVE = r"(?:in|after)\s+(\d{1,5}|[a-z]+(?:[ -][a-z]+)?)\s*(minutes?|mins?|hours?|hrs?)"
+
+
+def relative_minutes(text):
+    match = re.fullmatch(_RELATIVE, text.strip(), re.I)
+    if not match:
+        return None
+    number, unit = match.groups()
+    count = int(number) if number.isdecimal() else _NUMBER.get(number.lower().replace("-", " "))
+    if count is None:
+        return None
+    return count * (60 if unit.lower().startswith("h") else 1)
+
+
+def explicit_relative_request(text):
+    match = re.fullmatch(
+        r"(?:please\s+)?(?:remind\s+me\s+(?:to|for)\s+|"
+        r"(?:(?:set|create|add|schedule)\s+(?:(?:me\s+)?a\s+)?|a\s+)?"
+        r"reminder\s+(?:to|for)\s+)"
+        r"(.{1,180}?)\s+(" + _RELATIVE + r")(?:\s+please)?[.!]?",
+        text.strip(), re.I)
+    if not match:
+        return None
+    subject = match[1].strip()
+    # Keep mixed, conditional and recurring requests out of the offline write path.
+    allowed = all(c.isalnum() or c in " _-'’" or unicodedata.category(c).startswith("M")
+                  for c in subject)
+    if not allowed or not any(c.isalpha() for c in subject) or re.search(
+            r"\b(?:every|daily|weekly|monthly|yearly|if|unless|when|then|and|or|in|after|at|before|tomorrow|today|tonight)\b",
+            subject, re.I):
+        return None
+    minutes = relative_minutes(match[2])
+    return (subject, minutes) if minutes is not None else None
+
+
 def reply_time(text):
     text = text.strip().casefold()
+    minutes = relative_minutes(text.rstrip(".!"))
+    if minutes is not None:
+        return f"in {minutes} minutes"
     clock = r"(\d{1,2}(?::\d{2})?)"
     period = r"(morning|afternoon|evening)"
     match = re.fullmatch(period + r"\s+(?:at\s+)?" + clock, text)
@@ -55,6 +102,12 @@ def has_pending_reminder():
 
 def conversational_reminder(text, new_request):
     """Hold an unscheduled request until the same user supplies a time."""
+    explicit = explicit_relative_request(text) if new_request else None
+    if explicit is not None:
+        subject, minutes = explicit
+        if not 0 < minutes <= 525600:
+            return "Please provide a positive reminder delay of no more than one year. No reminder was created."
+        return create_reminder(message=subject, delay_minutes=minutes)["status"]
     time_str = None if new_request else reply_time(text)
     if not new_request and not time_str and not is_draft_cancel(text):
         return None
@@ -78,6 +131,9 @@ def conversational_reminder(text, new_request):
             return "What time should I remind you? Reply with a time like 5 pm, or cancel."
         if not pending:
             return None
+        minutes = relative_minutes(text.strip().rstrip(".!"))
+        if minutes is not None and not 0 < minutes <= 525600:
+            return "Please provide a positive reminder delay of no more than one year. Your reminder draft is still open."
         # Consume the durable draft before inserting a reminder. A failed or
         # uncertain write must not leave both a new reminder and a reusable draft.
         _unfinished.pop(uid, None)

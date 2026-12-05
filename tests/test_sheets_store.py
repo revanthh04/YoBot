@@ -349,7 +349,9 @@ class DurableStoreTests(IsolatedTest):
             with patch.object(bot.ai_agent, "interpret_message", return_value=None):
                 asyncio.run(bot.handle_voice(update, context))
         self.assertIn("save is pending", speak.call_args.args[0])
-        self.assertIn("save is pending", update.message.reply_text.call_args_list[0].args[0])
+        replies = [call.args[0] for call in update.message.reply_text.await_args_list]
+        self.assertIn("transcribing", replies[0])
+        self.assertTrue(any("save is pending" in text for text in replies[1:]))
 
     def test_startup_recovery_failure_prevents_polling_and_reconciliation(self):
         with patch.object(store, "restore_on_startup", side_effect=ValueError("sensitive API details")), \
